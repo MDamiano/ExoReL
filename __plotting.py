@@ -614,6 +614,7 @@ def plot_contribution(mnest, cube, solutions=0):
                                              ('NH3', param['fit_amm_cld'])) if enabled]
     continuum_label = ' + '.join(cloud_species) + ' cloud' if cloud_species else 'Continuum'
     continuum_name = '_'.join(cloud_species) + '_cld' if cloud_species else 'continuum'
+    data_markers = ('o', 's', '^', 'D', 'v', 'P', 'X', '<', '>', 'h')
     fig, axes = plt.subplots(len(groups), 1, squeeze=False, sharex=True,
                              figsize=(10., 4. * len(groups)), dpi=150)
     try:
@@ -654,8 +655,9 @@ def plot_contribution(mnest, cube, solutions=0):
                 if f'spectrum{obs}' in param.get('offset_to_fit', []):
                     label += ' (offset corrected)'
                 ax.errorbar(data['wl'], data['Fplanet'] + offset, yerr=data['error_p'],
-                            linestyle='', linewidth=.6, marker='o', markersize=4.2,
-                            capsize=1.8, color=plt.get_cmap('tab10')(obs % 10), label=label)
+                            linestyle='', linewidth=.6, marker=data_markers[obs % len(data_markers)],
+                            markersize=4.2, markerfacecolor='white', color='#222222',
+                            capsize=1.8, zorder=4, label=label)
             ax.set_ylabel('Albedo' if param['albedo_calc'] else
                           r'Contrast Ratio (F$_p$/F$_{\star}$)' if param['fp_over_fs'] else
                           'Planetary flux [W/m$^2$]')
@@ -1576,16 +1578,36 @@ def plot_PT_profile(mnest, bestfit_cube, solutions=0, *, ax=None,
         axis_bottom_candidates.append(surface_pressure)
         return True
 
-    truths = None
-    if mnest.param.get('truths') is not None:
-        truths = np.genfromtxt(mnest.param['truths'])
-    if truths is not None:
-        # Decode the same coordinates used by the retrieval, including gas
-        # composition: the moist profile cannot be reconstructed from thermal
-        # parameters alone, and partial-pressure retrievals have no filler.
+    param = mnest.param
+    if param.get('truths') is not None:
         from .__forward import prepare_forward_parameters
-        truth_evaluation = mnest._cube_to_evaluation(np.asarray(truths).reshape(-1))
-        tmp_param = prepare_forward_parameters(mnest.param, evaluation=truth_evaluation)
+
+        truths = np.loadtxt(param['truths'], ndmin=1)
+        gases = list(param['fit_molecules'])
+        if param['gas_fill'] is not None:
+            gases.append(param['gas_fill'])
+        n_fit = len(bestfit_cube)
+        n_posterior = n_fit + 2 - (len(gases) == 1)
+        if truths.shape == (n_fit,):
+            tmp_param = prepare_forward_parameters(param, evaluation=mnest._cube_to_evaluation(truths))
+        elif truths.shape in ((n_posterior,), (n_posterior - 1,)):
+            # Posterior order is log(P0), log(VMR) for each gas, albedo, then
+            # thermal parameters. Fixed pressure and single-gas VMR are omitted.
+            inputs = param.copy()
+            values = iter(truths)
+            if param['fit_p0'] or param['gas_par_space'] == 'partial_pressure':
+                inputs['P0'] = 10.0 ** next(values)
+            for gas in gases:
+                inputs['vmr_' + gas] = 1.0 if len(gases) == 1 else 10.0 ** next(values)
+            albedo_cols = param['surface_albedo_parameters'] if param['fit_ag'] else 0
+            ts, tj, log_tau, log_gamma, eta = itertools.islice(values, albedo_cols, albedo_cols + 5)
+            inputs.update(T_surface=ts, T_join=tj, tau_join=10.0 ** log_tau,
+                          gamma=10.0 ** log_gamma, eta=eta)
+            tmp_param = prepare_forward_parameters(inputs)
+        else:
+            raise ValueError(f"Invalid P-T truth vector in {param['truths']}: expected {n_fit} "
+                             f"retrieval values or {n_posterior} posterior values (last optional).")
+
         truth_profile = tmp_param['T']
         truth_pressure = tmp_param['P']
         truth_surface_pressure = tmp_param['P0']
