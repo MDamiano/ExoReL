@@ -1,4 +1,4 @@
-## [3.2.0] - 11/06/26
+## [3.2.0] - 12/09/26
 - Added `physics_model='emulator'`, which predicts reflected-light albedo with the H115 (clear) and C237 (mixed water clouds) networks on their native 0.2–2.0 µm grid, skipping the radiative-transfer tables. It supports rocky, isothermal, N2-fill atmospheres with a gray surface; unsupported configurations raise an error.
 - Added `AI_acceleration` to radiative-transfer runs, using H115 for eligible clear columns and falling back to radiative transfer otherwise.
 - Added `wave_file: "native"` with a required `wave_range` (µm) for dataset generation, saving unbinned spectra on the native Python RT or emulator grid; resume checks that the grid is unchanged.
