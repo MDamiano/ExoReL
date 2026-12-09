@@ -1,5 +1,6 @@
 __version__ = '3.2.0'
 __fmod_version__ = '3.3'
+__network_version__ = '1.0'
 
 import os
 import shutil
@@ -177,36 +178,96 @@ def _ensure_stsynphot_data(pkg_dir: str) -> str:
     return setup_stsynphot_data(local_root)
 
 
+_DRIVE_FORWARD_MOD_ID = "1hNBTBQUeuFqgZrF8uXjhUsbARKe0fRDf"
+_DRIVE_NETWORKS_ID = "1XTtvgpC_LBXJ4W-CECCiA6AViWS8H48d"
+
+
+def _version_matches(marker_path: str, expected: str) -> bool:
+    try:
+        with open(marker_path, "r", encoding="utf-8") as marker:
+            return marker.read().strip() == expected
+    except OSError:
+        return False
+
+
+def _download_drive_zip(file_id: str, name: str, destination: str) -> None:
+    """Download a public Google Drive ZIP archive and extract it into ``destination``."""
+    try:
+        import gdown  # type: ignore
+        import zipfile
+    except Exception as e:  # pragma: no cover - import-time environment dependent
+        raise RuntimeError(
+            f"Required data folder '{name}' is missing or outdated. Please install "
+            f"'gdown' (pip install gdown) and retry, or manually download '{name}' "
+            "from the project's README link."
+        ) from e
+
+    # Download the archive to an explicit filename. Passing a directory directly
+    # is ambiguous to gdown: versions that do not see a trailing separator can
+    # treat the directory itself as the output filename and return it, causing
+    # ZipFile to receive a directory path.
+    # use_cookies=False avoids interactive confirmation for public files.
+    with tempfile.TemporaryDirectory(prefix=f".{name}-", dir=destination) as download_dir:
+        archive_path = os.path.join(download_dir, f"{name}.zip")
+        downloaded_zip = gdown.download(id=file_id, output=archive_path, use_cookies=False)
+        if not downloaded_zip or not os.path.isfile(archive_path):
+            raise RuntimeError(f"Download failed for {name} archive.")
+        if not zipfile.is_zipfile(archive_path):
+            raise RuntimeError(f"Downloaded {name} file is not a valid ZIP archive.")
+        with zipfile.ZipFile(archive_path, "r") as zip_ref:
+            zip_ref.extractall(destination)
+    shutil.rmtree(os.path.join(destination, "__MACOSX"), ignore_errors=True)
+
+
+def _ensure_networks(forward_mod_path: str) -> None:
+    """Download or replace ``forward_mod/networks`` when its version is outdated."""
+    networks_path = os.path.join(forward_mod_path, "networks")
+    if _version_matches(os.path.join(networks_path, "__network_version__"), __network_version__):
+        return
+
+    print(
+        "ExoReL: Emulator networks are missing or outdated. Downloading from "
+        "Google Drive (~820 MB)... This may take a few minutes.",
+        flush=True,
+    )
+    # Extract into a staging directory so a failed download keeps the old networks.
+    staging_root = tempfile.mkdtemp(prefix=".networks-", dir=forward_mod_path)
+    try:
+        _download_drive_zip(_DRIVE_NETWORKS_ID, "networks", staging_root)
+        staged = os.path.join(staging_root, "networks")
+        if not _version_matches(os.path.join(staged, "__network_version__"), __network_version__):
+            raise RuntimeError(
+                "The downloaded archive does not contain networks/__network_version__ "
+                f"matching version {__network_version__}."
+            )
+        shutil.rmtree(networks_path, ignore_errors=True)
+        os.replace(staged, networks_path)
+    except Exception as e:  # pragma: no cover - network dependent
+        raise RuntimeError(
+            f"Failed to download the emulator networks from Google Drive: {e}"
+        ) from e
+    finally:
+        shutil.rmtree(staging_root, ignore_errors=True)
+    print("Success: ExoReL emulator networks are ready!")
+
+
 def _ensure_required_data():
     pkg_dir = os.path.dirname(os.path.abspath(__file__))
     required_dirs: Iterable[str] = ("forward_mod",)
     forward_mod_path = os.path.join(pkg_dir, "forward_mod")
-    version_marker_path = os.path.join(forward_mod_path, "__fmod_version__")
-    version_match = False
-    if os.path.isdir(forward_mod_path):
-        try:
-            with open(version_marker_path, "r", encoding="utf-8") as marker:
-                version_match = marker.read().strip() == __fmod_version__
-        except OSError:
-            version_match = False
-        if not version_match:
-            shutil.rmtree(forward_mod_path, ignore_errors=True)
+    preserved_networks = None
+    if os.path.isdir(forward_mod_path) and not _version_matches(
+        os.path.join(forward_mod_path, "__fmod_version__"), __fmod_version__
+    ):
+        # The networks are versioned separately; keep them across a forward_mod update.
+        networks_path = os.path.join(forward_mod_path, "networks")
+        if os.path.isdir(networks_path):
+            preserved_networks = tempfile.mkdtemp(prefix=".networks-keep-", dir=pkg_dir)
+            os.replace(networks_path, os.path.join(preserved_networks, "networks"))
+        shutil.rmtree(forward_mod_path, ignore_errors=True)
 
     missing = [d for d in required_dirs if not _is_nonempty_dir(os.path.join(pkg_dir, d))]
     if missing:
-        # Attempt to download the full folder from Google Drive via gdown
-        drive_forward_mod = "1hNBTBQUeuFqgZrF8uXjhUsbARKe0fRDf"
-        try:
-            import gdown  # type: ignore
-            import zipfile
-        except Exception as e:  # pragma: no cover - import-time environment dependent
-            raise RuntimeError(
-                "Required data folders missing: "
-                + ", ".join(missing)
-                + ". Please install 'gdown' (pip install gdown) and retry, or manually "
-                "download 'forward_mod' from the project's README link."
-            ) from e
-
         try:
             # Inform the user that a download is starting.
             print(
@@ -216,30 +277,7 @@ def _ensure_required_data():
                 flush=True,
             )
 
-            # Download the archive to an explicit filename. Passing ``pkg_dir``
-            # directly is ambiguous to gdown: versions that do not see a trailing
-            # separator can treat the directory itself as the output filename and
-            # return it, causing ZipFile to receive a directory path.
-            # use_cookies=False avoids interactive confirmation for public files.
-            for i in missing:
-                if i == "forward_mod":
-                    with tempfile.TemporaryDirectory(
-                        prefix=".forward-mod-", dir=pkg_dir
-                    ) as download_dir:
-                        archive_path = os.path.join(download_dir, "forward_mod.zip")
-                        downloaded_zip = gdown.download(
-                            id=drive_forward_mod,
-                            output=archive_path,
-                            use_cookies=False,
-                        )
-                        if not downloaded_zip or not os.path.isfile(archive_path):
-                            raise RuntimeError("Download failed for forward_mod archive.")
-                        if not zipfile.is_zipfile(archive_path):
-                            raise RuntimeError(
-                                "Downloaded forward_mod file is not a valid ZIP archive."
-                            )
-                        with zipfile.ZipFile(archive_path, "r") as zip_ref:
-                            zip_ref.extractall(pkg_dir)
+            _download_drive_zip(_DRIVE_FORWARD_MOD_ID, "forward_mod", pkg_dir)
 
             if not os.path.isdir(forward_mod_path):
                 with os.scandir(pkg_dir) as entries:
@@ -250,12 +288,20 @@ def _ensure_required_data():
                             os.rename(entry.path, forward_mod_path)
                         break
 
-            shutil.rmtree(os.path.join(pkg_dir, "__MACOSX"), ignore_errors=True)
-
         except Exception as e:  # pragma: no cover - network dependent
             raise RuntimeError(
                 f"Failed to download required data folders from Google Drive: {e}"
             ) from e
+        finally:
+            if preserved_networks is not None:
+                kept = os.path.join(preserved_networks, "networks")
+                networks_path = os.path.join(forward_mod_path, "networks")
+                if os.path.isdir(forward_mod_path) and not _version_matches(
+                    os.path.join(networks_path, "__network_version__"), __network_version__
+                ):
+                    shutil.rmtree(networks_path, ignore_errors=True)
+                    os.replace(kept, networks_path)
+                shutil.rmtree(preserved_networks, ignore_errors=True)
 
     # Validate again after download
     still_missing = [d for d in required_dirs if not _is_nonempty_dir(os.path.join(pkg_dir, d))]
@@ -269,6 +315,7 @@ def _ensure_required_data():
         print("Success: ExoReL forward-model data are ready!")
 
     _ensure_stsynphot_data(pkg_dir)
+    _ensure_networks(forward_mod_path)
 
 
 _ensure_required_data()
