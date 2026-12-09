@@ -52,6 +52,9 @@ else:
 
 
 class MULTINEST:
+    rt_tables = None
+    network_weights = None
+
     def __init__(self, par):
         self.param = par.copy()
         if par.get('PT_profile_type') == 'parametric':
@@ -59,6 +62,7 @@ class MULTINEST:
                               if key.startswith('vmr_')}
         if MPIrank == 0:
             self.param = pre_load_variables(self.param)
+            self.rt_tables, self.network_weights = separate_forward_tables(self.param)
             self.param = ranges(self.param)
 
     def _cube_to_evaluation(self, cube, n_obs=0):
@@ -181,6 +185,8 @@ class MULTINEST:
         evaluation = self._cube_to_evaluation(cube, n_obs=n_obs)
         forward_kwargs = {
             'evaluation': evaluation,
+            'rt_tables': self.rt_tables,
+            'network_weights': self.network_weights,
             'phi': phi,
             'n_obs': n_obs,
             'retrieval_mode': retrieval_mode,
@@ -447,6 +453,12 @@ class MULTINEST:
         if MPIimport and MPIsize > 1:
             MPI.COMM_WORLD.Barrier()  # wait for everybody to synchronize here
             self.param = MPI.COMM_WORLD.bcast(self.param, root=0)
+            self.rt_tables = MPI.COMM_WORLD.bcast(self.rt_tables, root=0)
+            if self.param.get('AI_acceleration') or self.param['physics_model'] == 'emulator':
+                weights = MPI.COMM_WORLD.bcast(self.network_weights, root=0)
+                if not is_root:
+                    self.network_weights = weights
+                del weights
             MPI.COMM_WORLD.Barrier()  # wait for everybody to synchronize here
 
         def loglike(cube, ndim, nparams):
@@ -774,7 +786,7 @@ class MULTINEST:
                     draw = obs if self.param.get('Mp_prior_type') == 'random_error' else None
                     groups.setdefault((phi, draw), []).append(obs)
                 for (phi, _), indices in groups.items():
-                    # Keep only one prepared atmosphere (including opacities) alive.
+                    # Keep only one prepared atmosphere alive.
                     native_spectrum = self._forward_cube(
                         cube, phi=phi, n_obs=indices[0], retrieval_mode=False, return_native=True,
                     )

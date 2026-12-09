@@ -77,8 +77,9 @@ def default_parameters():
     param['opar'] = 3.0  # correct the Rossland mean opacity at low pressure
 
     #### [MODEL_PAR] ####
-    param['physics_model'] = 'radiative_transfer'  # choose between 'radiative_transfer', 'dataset', or 'AI_model'
+    param['physics_model'] = 'radiative_transfer'  # choose between 'radiative_transfer', 'dataset', or 'emulator'
     param['physics_model_code_language'] = 'Python' # choose between 'C' and 'Python'
+    param['AI_acceleration'] = False  # whether to use the AI emulator for the clear column of the forward model (only for isothermal PT profile and without H2).
     param['opac_data'] = '2k'  # spectral resolution of the opacities
     param['opac_dir'] = None  # directory containing the opacities (this folder will have subdirectories for different spectral resolutions)
     param['use_float32'] = True  # whether or not to use float32 or float64 for the opacities precision
@@ -219,6 +220,8 @@ def read_parfile(param, parfile=None):
 
     with open(parfile_path, 'r') as f:
         paramdata = json.load(f)
+    if paramdata.get('physics_model') == 'emulator':
+        paramdata.setdefault('wtr_cld_type', 'mixed')
     for key, value in paramdata.items():
         param[key] = value
     del paramdata
@@ -278,6 +281,9 @@ def validate_spectrum_offsets(param):
 
 
 def setup_param_dict(param):
+    if param['physics_model'] == 'radiative_transfer' and param['physics_model_code_language'] not in ('Python', 'C'):
+        raise ValueError('physics_model_code_language must be "Python" or "C" for radiative transfer. '
+                         'To use the emulator, set "physics_model": "emulator".')
     validate_spectrum_offsets(param)
     if param['obs_numb'] is not None:
         param['obs_numb'] = int(param['obs_numb'])
@@ -458,6 +464,26 @@ def calc_mean_mol_mass(param):
     return param
 
 
+def uses_native_dataset_grid(param):
+    return (param.get('gen_dataset_mode', False) and param.get('wave_file') == 'native'
+            and (param['physics_model'] == 'emulator' or param['physics_model_code_language'] == 'Python'))
+
+
+def _set_native_dataset_grid(wavelength_um, param):
+    """Record the selected native wavelengths and return their slice bounds."""
+    start = np.searchsorted(wavelength_um, param['min_wl'])
+    stop = np.searchsorted(wavelength_um, param['max_wl'], side='right')
+    if start == stop:
+        raise ValueError("wave_range contains no native radiative-transfer wavelength samples.")
+    param['wl_native'] = True
+    param['spectrum'] = {'wl': wavelength_um[start:stop], 'bins': False}
+    if not (param['albedo_calc'] or param['fp_over_fs']):
+        # Planet flux uses the stellar flux integrated over each native pixel.
+        edges = _spectres_bin_edges(wavelength_um)
+        param['spectrum'].update(wl_low=edges[start:stop], wl_high=edges[start + 1:stop + 1])
+    return start, stop
+
+
 def load_input_spectrum(param):
     if param['ret_mode']:
         try:
@@ -511,6 +537,17 @@ def load_input_spectrum(param):
         except KeyError:
             print('An input spectrum is required, in the parameter file, use the "spectrum" keyword followed by the path of the file')
             sys.exit()
+    elif uses_native_dataset_grid(param):
+        limits = np.asarray(param.get('wave_range'))
+        if (limits.shape != (2,) or limits.dtype.kind not in 'iuf' or not np.isfinite(limits).all()
+                or not 0 < limits[0] < limits[1]):
+            raise ValueError('wave_file="native" requires wave_range=[min, max] in microns '
+                             'with finite values and 0 < min < max.')
+        param['min_wl'], param['max_wl'] = map(float, limits)
+        param['spectrum'] = {'bins': False}
+    elif param['physics_model'] == 'emulator' and (param.get('wave_file') == 'native' or param.get('wl_native')):
+        param['wl_native'] = True
+        param['spectrum'] = {'bins': False}
     else:
         try:
             spectrum = np.loadtxt(param['pkg_dir'] + 'forward_mod/Data/wl_bins/' + param['wave_file'] + '.dat')
@@ -877,6 +914,8 @@ def ranges(param):
     if param['fit_T']:
         if param['PT_profile_type'] == 'isothermal':
             param['tp_range'] = [0.0, 700.0]            # Atmospheric equilibrium temperature
+            if param['physics_model'] == 'emulator':
+                param['tp_range'] = [100.0, 550.0]         # Atmospheric equilibrium temperature
         elif param['PT_profile_type'] == 'parametric':
             for key, bounds in {
                 'T_surface_range': [200., 2000.],
@@ -1274,7 +1313,7 @@ def _opacity_resolving_power(param):
 
     wavelength = param.get('opacw')
     if wavelength is None:
-        return None
+        return param.get('opacity_resolving_power')
     wavelength = np.asarray(wavelength, dtype=float).reshape(-1)
     wavelength = wavelength[np.isfinite(wavelength) & (wavelength > 0.0)]
     if wavelength.size < 2:
@@ -1597,8 +1636,18 @@ def model_finalizzation(param, alb_wl, alb, planet_albedo=False, fp_over_fs=Fals
 
         if param['spectrum']['bins']:
             wl_bins = np.column_stack((observation['wl_low'], observation['wl_high']))
+            if param.get('physics_model') == 'emulator':
+                first = np.searchsorted(alb_wl, wl_bins[:, 0], side='right')
+                stop = np.searchsorted(alb_wl, wl_bins[:, 1])
+                if np.any(first >= stop):
+                    raise ValueError("An observation bin contains no native emulator wavelength samples.")
             albedo = custom_spectral_binning(wl_bins, alb_wl, alb, bins=True)
         else:
+            if param.get('physics_model') == 'emulator':
+                native_edges = _spectres_bin_edges(alb_wl)
+                edges = _spectres_bin_edges(wl)
+                if edges[0] < native_edges[0] or edges[-1] > native_edges[-1]:
+                    raise ValueError("The observation grid exceeds the native emulator wavelength range.")
             albedo = spectres(wl, alb_wl, alb, fill=False)
 
         wl_i = find_nearest(wl, param['min_wl'] - 0.05)
@@ -1744,7 +1793,7 @@ def _build_stellar_source_spectrum(param):
     return stellar_spectrum, model_metadata
 
 
-def _prepare_python_stellar_irradiance(param):
+def _prepare_python_stellar_irradiance(param, rt_tables=None):
     """Evaluate and dilute the selected stellar flux density on the opacity grid."""
     try:
         from astropy import units as u
@@ -1754,13 +1803,14 @@ def _prepare_python_stellar_irradiance(param):
             "requirements and retry."
         ) from exc
 
-    if 'opacw' not in param:
+    tables = param if rt_tables is None else rt_tables
+    if 'opacw' not in tables:
         raise RuntimeError('The opacity wavelength grid must be loaded before stellar irradiance.')
     if param.get('Rs') is None or param.get('major-a') is None:
         raise ValueError('Rs and major-a are required to dilute stellar flux to the planet.')
 
     target_dtype = np.float32 if param.get('use_float32', False) else np.float64
-    wavelength_nm = np.asarray(param['opacw'], dtype=np.float64).reshape(-1) * 1.0e9
+    wavelength_nm = np.asarray(tables['opacw'], dtype=np.float64).reshape(-1) * 1.0e9
     wavelength_micron = wavelength_nm * 1.0e-3
     model_signature = _stellar_model_signature(param)
     existing_irradiance = param.get('stellar_irradiance')
@@ -1923,7 +1973,22 @@ def take_star_spectrum(param, plot=False):
 
 
 def pre_load_variables(param):
-    if param['physics_model_code_language'] == 'Python':
+    """Load run data in the legacy layout for extraction by separate_forward_tables()."""
+    emulator = param.get('physics_model') == 'emulator'
+    if emulator:
+        from .forward_mod.AI_emulator import load_cloudy_network
+        network = load_cloudy_network()
+        param['AI_weights'] = network
+        if uses_native_dataset_grid(param):
+            _set_native_dataset_grid(network.wavelength, param)
+        elif param.get('wl_native') and not param.get('ret_mode'):
+            param['spectrum'] = {'wl': network.wavelength, 'bins': False}
+            param['min_wl'], param['max_wl'] = network.wavelength[[0, -1]]
+    elif param.get('AI_acceleration'):
+        from .forward_mod.AI_emulator import load_weights
+        param['AI_weights'] = load_weights()
+
+    if not emulator and param['physics_model_code_language'] == 'Python':
         zone_data = np.genfromtxt(param['pkg_dir'] + 'forward_mod/Data/zone_Earth_Full.dat', dtype=str, skip_header=1)
         if zone_data.ndim == 1 and zone_data.size:
             zone_data = zone_data.reshape(1, -1)
@@ -1949,6 +2014,9 @@ def pre_load_variables(param):
                 param['M-R_H2O'] = interp1d(M_R_H2O[:, 1], M_R_H2O[:, 0])
             else:
                 pass
+    if emulator:
+        return param
+
     #  Load Mie Calculation Results
     fldr_cld_fl = 'forward_mod/cloud_files/'
     if param['fit_wtr_cld']:
@@ -1995,6 +2063,21 @@ def pre_load_variables(param):
         param['NH3_g'] = data[:, 1:]
 
     return param
+
+
+def separate_forward_tables(param):
+    """Transfer ownership of preloaded lookup tables out of the run parameters."""
+    keys = {'opact', 'opacp', 'opacw', 'cia', 'photolysis_tables', 'reaction_tables',
+            'species_data', 'species_by_num', 'zone_data', 'aer_h2so4', 'aer_s8',
+            'H2OL_r', 'NH3_r'}
+    molecules = set(param.get('supported_molecules', ())) | set(param.get('fit_molecules', ()))
+    if param.get('gas_fill'):
+        molecules.add(param['gas_fill'])
+    keys.update('opac' + mol.lower() for mol in molecules)
+    for field in ('c', 'a', 'g'):
+        keys.update((f'NH3_{field}', f'H2OL_{field}', f'H2OL_{field}_ice', f'H2OL_{field}_liquid'))
+    rt_tables = {key: param.pop(key) for key in keys if key in param}
+    return rt_tables, param.pop('AI_weights', None)
 
 
 def load_reactions(param):
@@ -2276,8 +2359,13 @@ def load_cross(param):
             if param['use_float32']:
                 param['opac' + mol.lower()] = np.array(param['opac' + mol.lower()], dtype=np.float32)
 
-    strt = find_nearest(param['opacw'][0] * 1e6, param['min_wl'] - 0.05) - 20
-    end = find_nearest(param['opacw'][0] * 1e6, param['max_wl'] + 0.05) + 20
+    if uses_native_dataset_grid(param):
+        # Match the RT solver's meters-to-nm-to-microns conversion exactly.
+        wl = np.asarray(param['opacw'][0], dtype=float) * 1e9 * 1e-3
+        strt, end = _set_native_dataset_grid(wl, param)
+    else:
+        strt = find_nearest(param['opacw'][0] * 1e6, param['min_wl'] - 0.05) - 20
+        end = find_nearest(param['opacw'][0] * 1e6, param['max_wl'] + 0.05) + 20
     param['opacw'] = (param['opacw'][0][strt:end]).reshape(1, -1)
 
     if not param['fit_T'] and param['PT_profile_type'] == 'isothermal':
@@ -2604,7 +2692,7 @@ def detect_gen_npar(param):
     parameters = []
     for key, value in param.items():
         if key.endswith('_range'):
-            if key in ('pp_range', 'vmr_range') or (
+            if key in ('wave_range', 'pp_range', 'vmr_range') or (
                 param.get('PT_profile_type') == 'parametric' and (
                     key == 'clr_range' or any(
                         key == prefix + mol + '_range'

@@ -74,6 +74,23 @@ to use its legacy `solar0.txt` illumination spectrum.
 ```
 
 ## Usage
+
+For reflected-light spectra, select the forward calculation with `physics_model` and `AI_acceleration`.
+
+| `physics_model` | `AI_acceleration` | Calculation |
+|---|---|---|
+| `radiative_transfer` | `false` | Radiative transfer for each required column |
+| `radiative_transfer` | `true` | Radiative transfer for the cloudy column and H115 for eligible clear columns |
+| `emulator` | Either | H115 predicts clear albedo and C237 applies water-cloud coverage to give disk-averaged albedo |
+
+Emulator mode loads `NN_clear_10k.npz` and `NN_cloudy_10k.npz` at startup and skips radiative-transfer tables.
+It supports rocky, isothermal N₂-fill atmospheres with a gray surface and optional mixed water clouds.
+For emulator parfiles, `wtr_cld_type` defaults to `mixed`. The native grid has 2,304 wavelengths from
+0.200100 to 1.999528 µm. Dataset `wave_file: "native"` selects samples of this network grid within `wave_range`.
+The emulator abundance-sensitivity plot compares the full retrieved spectrum with spectra computed
+by capping one fitted gas at a volume mixing ratio of 10⁻¹⁰ and assigning the difference to N₂.
+Both networks are reevaluated, so the H₂O curve includes the cloud response.
+
 You have to prepare the "retrieval_example.dat" and "forward_example.dat" parameters files before running ExoReL.
 
 You can generate a transmission spectrum by typing in a python instance or script.py file the following lines:
@@ -105,6 +122,11 @@ You can generate a dataset of spectra (see `examples/gen_par.json`) with:
 `ds = ExoReL.CREATE_DATASET()`
 
 `ds.run_forward('gen_par.json')`
+
+To save spectra on the Python radiative-transfer model's native opacity grid, set
+`"wave_file": "native"` and `"wave_range": [0.2, 2.0]` in the dataset JSON.
+The range is required and is expressed in microns. Every native sample within
+the inclusive limits is saved to `wavelength.dat`, and the spectra bypass final binning.
 
 Dataset generation also runs in parallel with `mpirun`. At the end of each run, the output directory contains:
 * `dataset.csv`: the sampled parameters, one row per spectrum;

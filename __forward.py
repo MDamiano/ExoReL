@@ -148,8 +148,9 @@ def _adaptive_altitude_grid(altitude, cloud_indices, n_layer):
 
 
 class RADIATIVE_TRANSFER_C:
-    def __init__(self, param, retrieval=True, canc_metadata=False):
+    def __init__(self, param, retrieval=True, canc_metadata=False, rt_tables=None):
         self.param = copy.deepcopy(param)
+        self.rt_tables = self.param if rt_tables is None else rt_tables
         self.process = str(self.param['core_number']) + str(random.randint(0, 100000)) + alphabet() + alphabet() + alphabet() + str(random.randint(0, 100000))
         self.package_dir = param['pkg_dir']
         self.retrieval = retrieval
@@ -493,22 +494,22 @@ class RADIATIVE_TRANSFER_C:
                         if water_cloud_ice_mask(self.param, tl[j]): # ice
                             VP = 4. * math.pi / 3. * ((r2 * 1.0e-6 * np.exp(0.5 * np.log(sig) ** 2.)) ** 3.) * 1.0e+6 * 0.92  # g
                             for indi in range(0, 324):
-                                tck = interp1d(np.log10(self.param['H2OL_r']), np.log10(self.param['H2OL_c_ice'][:, indi]))
+                                tck = interp1d(np.log10(self.rt_tables['H2OL_r']), np.log10(self.rt_tables['H2OL_c_ice'][:, indi]))
                                 temporaneo = tck(np.log10(max(0.01, min(r0, 100))))
                                 cro_h2o[j, indi] = cloudden[j] / VP * 1.0e-3 * (10. ** temporaneo)  # cm-1
-                                tck = interp1d(np.log10(self.param['H2OL_r']), self.param['H2OL_a_ice'][:, indi])
+                                tck = interp1d(np.log10(self.rt_tables['H2OL_r']), self.rt_tables['H2OL_a_ice'][:, indi])
                                 alb_h2o[j, indi] = tck(np.log10(max(0.01, min(r0, 100))))
-                                tck = interp1d(np.log10(self.param['H2OL_r']), self.param['H2OL_g_ice'][:, indi])
+                                tck = interp1d(np.log10(self.rt_tables['H2OL_r']), self.rt_tables['H2OL_g_ice'][:, indi])
                                 geo_h2o[j, indi] = tck(np.log10(max(0.01, min(r0, 100))))
                         else: # liquid
                             VP = 4. * math.pi / 3. * ((r2 * 1.0e-6 * np.exp(0.5 * np.log(sig) ** 2.)) ** 3.) * 1.0e+6 * 1.0  # g
                             for indi in range(0, 324):
-                                tck = interp1d(np.log10(self.param['H2OL_r']), np.log10(self.param['H2OL_c_liquid'][:, indi]))
+                                tck = interp1d(np.log10(self.rt_tables['H2OL_r']), np.log10(self.rt_tables['H2OL_c_liquid'][:, indi]))
                                 temporaneo = tck(np.log10(max(0.01, min(r0, 100))))
                                 cro_h2o[j, indi] = cloudden[j] / VP * 1.0e-3 * (10. ** temporaneo)  # cm-1
-                                tck = interp1d(np.log10(self.param['H2OL_r']), self.param['H2OL_a_liquid'][:, indi])
+                                tck = interp1d(np.log10(self.rt_tables['H2OL_r']), self.rt_tables['H2OL_a_liquid'][:, indi])
                                 alb_h2o[j, indi] = tck(np.log10(max(0.01, min(r0, 100))))
-                                tck = interp1d(np.log10(self.param['H2OL_r']), self.param['H2OL_g_liquid'][:, indi])
+                                tck = interp1d(np.log10(self.rt_tables['H2OL_r']), self.rt_tables['H2OL_g_liquid'][:, indi])
                                 geo_h2o[j, indi] = tck(np.log10(max(0.01, min(r0, 100))))
                     else:  # liquid or ice
                         if self.param['wtr_cld_type'] == 'liquid':  # liquid
@@ -516,12 +517,12 @@ class RADIATIVE_TRANSFER_C:
                         else:  # ice
                             VP = 4. * math.pi / 3. * ((r2 * 1.0e-6 * np.exp(0.5 * np.log(sig) ** 2.)) ** 3.) * 1.0e+6 * 0.92  # g
                         for indi in range(0, 324):
-                            tck = interp1d(np.log10(self.param['H2OL_r']), np.log10(self.param['H2OL_c'][:, indi]))
+                            tck = interp1d(np.log10(self.rt_tables['H2OL_r']), np.log10(self.rt_tables['H2OL_c'][:, indi]))
                             temporaneo = tck(np.log10(max(0.01, min(r0, 100))))
                             cro_h2o[j, indi] = cloudden[j] / VP * 1.0e-3 * (10. ** temporaneo)  # cm-1
-                            tck = interp1d(np.log10(self.param['H2OL_r']), self.param['H2OL_a'][:, indi])
+                            tck = interp1d(np.log10(self.rt_tables['H2OL_r']), self.rt_tables['H2OL_a'][:, indi])
                             alb_h2o[j, indi] = tck(np.log10(max(0.01, min(r0, 100))))
-                            tck = interp1d(np.log10(self.param['H2OL_r']), self.param['H2OL_g'][:, indi])
+                            tck = interp1d(np.log10(self.rt_tables['H2OL_r']), self.rt_tables['H2OL_g'][:, indi])
                             geo_h2o[j, indi] = tck(np.log10(max(0.01, min(r0, 100))))
             
             if self.param['fit_amm_cld']:
@@ -532,12 +533,12 @@ class RADIATIVE_TRANSFER_C:
                     r0 = r2 * np.exp(-np.log(sig) ** 2.)  # micron
                     VP = 4. * math.pi / 3. * ((r2 * 1.0E-6 * np.exp(0.5 * (np.log(sig) ** 2.))) ** 3.) * 1.0E+6 * 0.87  # g
                     for indi in range(0, 324):
-                        tck = interp1d(np.log10(self.param['NH3_r']), np.log10(self.param['NH3_c'][:, indi]))
+                        tck = interp1d(np.log10(self.rt_tables['NH3_r']), np.log10(self.rt_tables['NH3_c'][:, indi]))
                         temporaneo = tck(np.log10(max(0.01, min(r0, 100))))
                         cro_nh3[j, indi] = cloudden_nh3[j] / VP * 1.0e-3 * (10. ** temporaneo)  # cm-1
-                        tck = interp1d(np.log10(self.param['NH3_r']), self.param['NH3_a'][:, indi])
+                        tck = interp1d(np.log10(self.rt_tables['NH3_r']), self.rt_tables['NH3_a'][:, indi])
                         alb_nh3[j, indi] = tck(np.log10(max(0.01, min(r0, 100))))
-                        tck = interp1d(np.log10(self.param['NH3_r']), self.param['NH3_g'][:, indi])
+                        tck = interp1d(np.log10(self.rt_tables['NH3_r']), self.rt_tables['NH3_g'][:, indi])
                         geo_nh3[j, indi] = tck(np.log10(max(0.01, min(r0, 100))))
 
         if self.param['fit_wtr_cld']:
@@ -1787,8 +1788,9 @@ class RADIATIVE_TRANSFER_C:
     
 
 class RADIATIVE_TRANSFER_PYTHON:
-    def __init__(self, param):
+    def __init__(self, param, rt_tables=None):
         self.param = copy.deepcopy(param)
+        self.rt_tables = self.param if rt_tables is None else rt_tables
         self.hazes_calc = param['hazes']
         self._python_core_cache = {}
         self.test = False
@@ -1805,7 +1807,7 @@ class RADIATIVE_TRANSFER_PYTHON:
                 print(f"__surface_structure [{label}]: {now - _surface_timer_block:.3f}s")
                 _surface_timer_block = now
 
-        wl_grid = np.asarray(self.param['opacw'], dtype=float).reshape(-1) * 1.0e6
+        wl_grid = np.asarray(self.rt_tables['opacw'], dtype=float).reshape(-1) * 1.0e6
         self.surf_alb = np.zeros(len(wl_grid))
         if self.param['surface_albedo_parameters'] == int(1):
             self.surf_alb += self.param['Ag']
@@ -1999,20 +2001,20 @@ class RADIATIVE_TRANSFER_PYTHON:
         if self.param['fit_wtr_cld'] and 'H2O' in self.param['fit_molecules'] and self.param['wtr_cld_type'] == 'mixed':
             ice_mask = water_cloud_ice_mask(self.param, tl)
             cro_h2o, alb_h2o, geo_h2o = self._compute_cloud_optics_from_tables(
-                self.param['H2OL_r'],
-                self.param['H2OL_c_liquid'],
-                self.param['H2OL_a_liquid'],
-                self.param['H2OL_g_liquid'],
+                self.rt_tables['H2OL_r'],
+                self.rt_tables['H2OL_c_liquid'],
+                self.rt_tables['H2OL_a_liquid'],
+                self.rt_tables['H2OL_g_liquid'],
                 particlesize,
                 cloudden * (~ice_mask),
                 1.0,
                 sig,
             )
             cro_h2o_ice, alb_h2o_ice, geo_h2o_ice = self._compute_cloud_optics_from_tables(
-                self.param['H2OL_r'],
-                self.param['H2OL_c_ice'],
-                self.param['H2OL_a_ice'],
-                self.param['H2OL_g_ice'],
+                self.rt_tables['H2OL_r'],
+                self.rt_tables['H2OL_c_ice'],
+                self.rt_tables['H2OL_a_ice'],
+                self.rt_tables['H2OL_g_ice'],
                 particlesize,
                 cloudden * ice_mask,
                 0.92,
@@ -2025,10 +2027,10 @@ class RADIATIVE_TRANSFER_PYTHON:
         elif self.param['fit_wtr_cld'] and 'H2O' in self.param['fit_molecules']:
             water_material_density = 1.0 if self.param['wtr_cld_type'] == 'liquid' else 0.92
             cro_h2o, alb_h2o, geo_h2o = self._compute_cloud_optics_from_tables(
-                self.param['H2OL_r'],
-                self.param['H2OL_c'],
-                self.param['H2OL_a'],
-                self.param['H2OL_g'],
+                self.rt_tables['H2OL_r'],
+                self.rt_tables['H2OL_c'],
+                self.rt_tables['H2OL_a'],
+                self.rt_tables['H2OL_g'],
                 particlesize,
                 cloudden,
                 water_material_density,
@@ -2041,10 +2043,10 @@ class RADIATIVE_TRANSFER_PYTHON:
 
         if self.param['fit_amm_cld'] and 'NH3' in self.param['fit_molecules']:
             cro_nh3, alb_nh3, geo_nh3 = self._compute_cloud_optics_from_tables(
-                self.param['NH3_r'],
-                self.param['NH3_c'],
-                self.param['NH3_a'],
-                self.param['NH3_g'],
+                self.rt_tables['NH3_r'],
+                self.rt_tables['NH3_c'],
+                self.rt_tables['NH3_a'],
+                self.rt_tables['NH3_g'],
                 particlesize_nh3,
                 cloudden_nh3,
                 0.87,
@@ -2252,8 +2254,8 @@ class RADIATIVE_TRANSFER_PYTHON:
         return low_values + (high_values - low_values) * weight[:, np.newaxis]
 
     def _prepare_opacity_interpolation(self, temperature, pressure):
-        temp_grid = np.asarray(self.param['opact'], dtype=float).reshape(-1)
-        press_grid = np.asarray(self.param['opacp'], dtype=float).reshape(-1)
+        temp_grid = np.asarray(self.rt_tables['opact'], dtype=float).reshape(-1)
+        press_grid = np.asarray(self.rt_tables['opacp'], dtype=float).reshape(-1)
         n_layers = temperature.size
 
         if temp_grid.size == 1:
@@ -2330,7 +2332,7 @@ class RADIATIVE_TRANSFER_PYTHON:
         return interpolated
 
     def _evaluate_cia_tables(self, wavelength_nm, temperature):
-        cia = self.param.get('cia', {})
+        cia = self.rt_tables.get('cia', {})
         temp_grid = np.asarray(cia.get('temperature_grid', []), dtype=float)
         tables = cia.get('tables', {})
         n_layers = temperature.size
@@ -2494,7 +2496,7 @@ class RADIATIVE_TRANSFER_PYTHON:
         opacity_interp = self._prepare_opacity_interpolation(tl, pl)
 
         clipped_cross_temperature = np.clip(tl, 200.0, 300.0)
-        for std_num, table in self.param.get('photolysis_tables', {}).items():
+        for std_num, table in self.rt_tables.get('photolysis_tables', {}).items():
             if std_num >= xx.shape[1]:
                 continue
             number_density = xx[:, std_num]
@@ -2515,7 +2517,7 @@ class RADIATIVE_TRANSFER_PYTHON:
             active_molecules.append(gas_fill)
         for mol_name in active_molecules:
             param_key = 'opac' + mol_name.lower()
-            if param_key not in self.param:
+            if param_key not in self.rt_tables:
                 continue
             std_num = self.species_to_num.get(mol_name)
             if std_num is None:
@@ -2523,7 +2525,7 @@ class RADIATIVE_TRANSFER_PYTHON:
             number_density = xx[:, std_num]
             if not np.any(number_density):
                 continue
-            sigma = self._evaluate_opacity_table(self.param[param_key], opacity_interp)
+            sigma = self._evaluate_opacity_table(self.rt_tables[param_key], opacity_interp)
             wa += sigma * number_density[:, np.newaxis]
 
         cia_terms = self._evaluate_cia_tables(wavelength_nm, tl)
@@ -2968,7 +2970,7 @@ class RADIATIVE_TRANSFER_PYTHON:
         if profile is None or cloud_optics is None:
             raise RuntimeError("Atmospheric structure must be computed before the Python core runs.")
 
-        wavelength_m = np.asarray(self.param['opacw'], dtype=float).reshape(-1)
+        wavelength_m = np.asarray(self.rt_tables['opacw'], dtype=float).reshape(-1)
         wavelength_nm = wavelength_m * 1.0e9
         stellar_irradiance = self.param.get('stellar_irradiance')
         if stellar_irradiance is None:
@@ -3244,13 +3246,14 @@ def prepare_forward_parameters(
     return _prepare_forward_column(param, clear_clouds=clear_clouds)
 
 
-def forward(parameters_dictionary, evaluation=None, phi=None, n_obs=None, retrieval_mode=True, core_number=None, albedo_calc=False, fp_over_fs=False, canc_metadata=False, return_clear_spectrum=False, return_native=False):
+def forward(parameters_dictionary, evaluation=None, phi=None, n_obs=None, retrieval_mode=True, core_number=None, albedo_calc=False, fp_over_fs=False, canc_metadata=False, return_clear_spectrum=False, return_native=False, rt_tables=None, network_weights=None):
     """Return the model, optionally with its clear spectrum in the same units/grid.
 
     Outside retrieval mode, return_clear_spectrum=True returns
     (wavelength, model, clear_model). Retrieval mode always returns model.
     return_native=True instead returns (prepared parameters, native wavelength,
     native albedo), allowing one physical spectrum to serve multiple observations.
+    rt_tables and network_weights are shared across evaluations of the same run.
     """
     validate_cloud_species_configuration(parameters_dictionary)
     param = apply_forward_evaluation(
@@ -3277,9 +3280,11 @@ def forward(parameters_dictionary, evaluation=None, phi=None, n_obs=None, retrie
         param['P0'] = 1.1
     cloud_fraction = validate_cloud_fraction(param.get('cld_frac', 1.0))
 
-    def _run_column(column_param, auxiliary=False, clear_clouds=False):
+    table_kwargs = {} if rt_tables is None else {'rt_tables': rt_tables}
+
+    def _run_column(scalar_param, auxiliary=False, clear_clouds=False, target_wl=None):
         column_param = _prepare_forward_column(
-            column_param,
+            scalar_param,
             clear_clouds=clear_clouds,
         )
         if (
@@ -3304,24 +3309,51 @@ def forward(parameters_dictionary, evaluation=None, phi=None, n_obs=None, retrie
                 'Unknown physics_model: ' + str(column_param['physics_model'])
             )
 
+        if column_param.get('AI_acceleration') and (clear_clouds or not has_clouds):
+            from .forward_mod.AI_emulator import clear_spectrum
+            prediction_wl = target_wl
+            if prediction_wl is None and uses_native_dataset_grid(scalar_param):
+                prediction_wl = scalar_param['spectrum']['wl']
+            prediction = clear_spectrum(scalar_param, prediction_wl, weights=network_weights)
+            if prediction is not None:
+                return column_param, *prediction
+
         if column_param['physics_model_code_language'] == 'Python':
             # Dataset generation can vary stellar radius, temperature, or
             # orbital distance after the initial preload. Revalidate the
             # opacity-grid stellar model and update geometric dilution here.
-            column_param = _prepare_python_stellar_irradiance(column_param)
-            mod = RADIATIVE_TRANSFER_PYTHON(column_param)
+            column_param = _prepare_python_stellar_irradiance(column_param, **table_kwargs)
+            mod = RADIATIVE_TRANSFER_PYTHON(column_param, **table_kwargs)
         else:
             mod = RADIATIVE_TRANSFER_C(
                 column_param,
                 retrieval=(retrieval_mode or auxiliary),
                 canc_metadata=(canc_metadata or auxiliary),
+                **table_kwargs,
             )
         alb_wl, alb = mod.run_forward()
+        if target_wl is not None and not np.array_equal(target_wl, alb_wl):
+            raise ValueError("The cloudy and clear atmospheric columns returned different wavelength grids.")
         return column_param, alb_wl, alb
 
     has_clouds = param['fit_wtr_cld'] or param['fit_amm_cld']
     clear_alb = None
-    if not has_clouds or cloud_fraction == 1.0:
+    if param['physics_model'] == 'emulator':
+        from .forward_mod.AI_emulator import emulator_spectra
+        mol = param.get('mol_contr') if param.get('contribution') else None
+        if mol is not None:
+            if mol not in param['fit_molecules'] or mol == param['gas_fill']:
+                raise ValueError(f'Emulator abundance sensitivity requires a fitted trace gas, got {mol}.')
+            key = 'vmr_' + mol
+            reduced = min(param[key], 1e-10)  # H115's trace abundance for an absent gas.
+            param['vmr_' + param['gas_fill']] += param[key] - reduced
+            param[key] = reduced
+        network = network_weights if network_weights is not None else param.get('AI_weights')
+        alb_wl, alb, clear_alb = emulator_spectra(param, cloud_fraction, network)
+        result_param = (_prepare_forward_column(param, clear_clouds=cloud_fraction == 0)
+                        if return_native else param)
+        clear_param, clear_wl = param, alb_wl
+    elif not has_clouds or cloud_fraction == 1.0:
         result_param, alb_wl, alb = _run_column(param)
     elif cloud_fraction == 0.0:
         result_param, alb_wl, alb = _run_column(
@@ -3335,15 +3367,15 @@ def forward(parameters_dictionary, evaluation=None, phi=None, n_obs=None, retrie
             param,
             auxiliary=True,
             clear_clouds=True,
+            target_wl=cloudy_wl,
         )
 
-        if not np.array_equal(cloudy_wl, clear_wl):
-            raise ValueError(
-                "The cloudy and clear atmospheric columns returned different "
-                "wavelength grids."
-            )
+        if clear_wl.size != cloudy_wl.size:
+            # The emulator covers a contiguous subset of the padded RT grid.
+            start = np.searchsorted(cloudy_wl, clear_wl[0])
+            cloudy_alb = cloudy_alb[start:start + clear_wl.size]
         result_param = cloudy_param
-        alb_wl = cloudy_wl
+        alb_wl = clear_wl
         alb = (
             cloud_fraction * cloudy_alb
             + (1.0 - cloud_fraction) * clear_alb
@@ -3370,13 +3402,8 @@ def forward(parameters_dictionary, evaluation=None, phi=None, n_obs=None, retrie
         else:
             if clear_alb is None:
                 clear_param, clear_wl, clear_alb = _run_column(
-                    param, auxiliary=True, clear_clouds=True,
+                    param, auxiliary=True, clear_clouds=True, target_wl=alb_wl,
                 )
-                if not np.array_equal(alb_wl, clear_wl):
-                    raise ValueError(
-                        "The cloudy and clear atmospheric columns returned different "
-                        "wavelength grids."
-                    )
             _, clear_model = model_finalizzation(
                 clear_param, clear_wl, clear_alb,
                 planet_albedo=albedo_calc, fp_over_fs=fp_over_fs, n_obs=n_obs,

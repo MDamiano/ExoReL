@@ -181,8 +181,7 @@ def validate_dataset_thermal_row(param, values):
     """Check the decoded column on the same pressure grid used by forward().
 
     This runs before a design row is persisted or dispatched to a worker.
-    The shallow copy deliberately shares read-only opacity arrays; the
-    temperature evaluator only reads scalar composition and thermal inputs.
+    The temperature evaluator only reads scalar composition and thermal inputs.
     """
     atmosphere = param.copy()
     for name in ('T_surface', 'T_join', 'tau_join', 'gamma', 'eta'):
@@ -436,6 +435,8 @@ def load_dataset_resume_design(param):
         wavelength = np.atleast_1d(np.loadtxt(wavelength_path))
         if wavelength.shape != (packed_shape[1],) or not np.all(np.isfinite(wavelength)):
             raise ValueError('Compacted wavelength grid does not match the spectra.')
+        if uses_native_dataset_grid(param) and not np.array_equal(wavelength, param['spectrum']['wl']):
+            raise ValueError('Compacted wavelength grid differs from the requested native grid.')
     for filename, required in (
         ('dataset_errorbars.npx', has_noise),
         ('dataset_spectra_clear.npx', bool(param.get('save_clear_spectrum', False))),
@@ -487,7 +488,8 @@ def dataset_sample_complete(path, index, param):
     grid = param.get('spectrum')
     expected_wavelength = grid.get('wl') if isinstance(grid, dict) else None
     if param.get('wl_native', False):
-        expected_wavelength = None
+        if not uses_native_dataset_grid(param):
+            expected_wavelength = None
     elif expected_wavelength is not None and param.get('min_wl') is not None and param.get('max_wl') is not None:
         low = find_nearest(expected_wavelength, param['min_wl'] - 0.05)
         high = find_nearest(expected_wavelength, param['max_wl'] + 0.05)
@@ -811,6 +813,7 @@ class GEN_DATASET:
         if mixed_planet_class_enabled(self.param):
             self.param = configure_mixed_planet_class(self.param)
         self.param = pre_load_variables(self.param)
+        self.rt_tables, self.network_weights = separate_forward_tables(self.param)
         if conditional_mass_prior_enabled(self.param):
             validate_conditional_radius_range(self.param)
 
@@ -986,6 +989,12 @@ class GEN_DATASET:
 
                     append_mode = True
 
+                    wavelength_path = os.path.join(self.param['out_dir'], 'wavelength.dat')
+                    if uses_native_dataset_grid(self.param) and os.path.isfile(wavelength_path):
+                        existing_wl = np.atleast_1d(np.loadtxt(wavelength_path))
+                        if not np.array_equal(existing_wl, self.param['spectrum']['wl']):
+                            raise ValueError('Existing wavelength.dat differs from the requested native grid.')
+
                 had_clear = existing_dataset_has_clear_spectra(self.param['out_dir'])
                 if had_clear is not None and had_clear != bool(self.param.get('save_clear_spectrum', False)):
                     raise ValueError("Keep save_clear_spectrum unchanged when appending to a dataset.")
@@ -1067,6 +1076,8 @@ class GEN_DATASET:
                 'gaussian_noise', 'curated_noise', 'save_clear_spectrum',
                 'save_derived_temperatures', 'albedo_calc', 'fp_over_fs',
             )
+            if uses_native_dataset_grid(self.param):
+                resume_keys += ('wave_file', 'wave_range', 'physics_model_code_language', 'opac_data')
             if self.param['PT_profile_type'] == 'parametric':
                 resume_keys += tuple(
                     key for key in ('T_surface', 'T_join', 'tau_join', 'gamma', 'eta')
@@ -1323,6 +1334,7 @@ class GEN_DATASET:
                         fp_over_fs=self.param['fp_over_fs'],
                         canc_metadata=True,
                         return_clear_spectrum=save_clear,
+                        rt_tables=self.rt_tables, network_weights=self.network_weights,
                     )
                     if save_clear:
                         wl, model, clear_model = result

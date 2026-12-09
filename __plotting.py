@@ -299,11 +299,24 @@ def _phase_groups(mnest, cube):
     return groups
 
 
+def _emulator_plot_bins(native_wl, lo, hi):
+    """Fit complete R≈450 bins within the requested native wavelength range."""
+    lo, hi = max(lo, native_wl[0]), min(hi, native_wl[-1])
+    if lo >= hi:
+        raise ValueError('Plot wavelength range is outside the native emulator grid.')
+    count = max(1, int(np.log(hi / lo) / np.log1p(1 / 450)))
+    edges = np.geomspace(lo, hi, count + 1)
+    return np.column_stack((edges[:-1], edges[1:]))
+
+
 def _smooth_plot_spectrum(prepared, native_wl, native_albedo):
-    """Rebin a full-range physical spectrum onto a copied R=500 plotting grid."""
+    """Rebin the native spectrum onto a separate plotting grid."""
     smooth = prepared.copy()
-    bins = reso_range(prepared['min_wl'], prepared['max_wl'], res=500, bins=True)
-    bins[-1, 1] = prepared['max_wl']
+    if prepared.get('physics_model') == 'emulator':
+        bins = _emulator_plot_bins(native_wl, prepared['min_wl'], prepared['max_wl'])
+    else:
+        bins = reso_range(prepared['min_wl'], prepared['max_wl'], res=500, bins=True)
+        bins[-1, 1] = prepared['max_wl']
     smooth.update(obs_numb=None, wl_native=False, spectrum={
         'wl': bins.mean(axis=1), 'wl_low': bins[:, 0], 'wl_high': bins[:, 1], 'bins': True,
     })
@@ -323,7 +336,8 @@ def _plot_grouped_spectra(mnest, cube, solutions):
         native = mnest._forward_cube(cube, phi=phi, n_obs=indices[0],
                                     retrieval_mode=False, return_native=True)
         wl, curve = _smooth_plot_spectrum(*native)
-        axes[panel].plot(wl, curve, color='#404784', lw=1.2, label='MAP (R=500)')
+        resolution = 450 if mnest.param.get('physics_model') == 'emulator' else 500
+        axes[panel].plot(wl, curve, color='#404784', lw=1.2, label=f'MAP (R={resolution})')
         suffix = '' if len(groups) == 1 else f'_phase{panel}'
         np.savetxt(os.path.join(mnest.param['out_dir'], f'Best_fit{suffix}_sol{solutions}.dat'),
                    np.column_stack((wl, curve)), header=f'wavelength_micron model; phase_deg={np.rad2deg(phi):g}')
@@ -405,6 +419,14 @@ def plot_nest_spec(mnest, cube, solutions=0):
     _apply_plot_style()
 
     def _load_target_bins():
+        if mnest.param.get('physics_model') == 'emulator':
+            native = mnest.network_weights.wavelength
+            lo, hi = native[[0, -1]]
+            if not mnest.param['mol_custom_wl']:
+                observed = mnest.param['spectrum']['wl']
+                lo, hi = min(observed) - 0.05, max(observed) + 0.05
+            bins = _emulator_plot_bins(native, lo, hi)
+            return bins, bins.mean(axis=1)
         new_wl = reso_range(0.2, 20.0, res=500, bins=True)
         if mnest.param['mol_custom_wl']:
             new_wl_central = np.mean(new_wl, axis=1)
@@ -440,10 +462,9 @@ def plot_nest_spec(mnest, cube, solutions=0):
             markerfacecolor='#e24a33', markeredgecolor='#222222', markersize=4.5,
             capsize=2.0, label='Data')
 
-        # Prepare R=500 grid once
         new_wl, new_wl_central = _load_target_bins()
 
-        # Temporarily swap spectrum grid to R=500 for plotting a smooth curve
+        # Temporarily swap the spectrum grid for plotting a smooth curve.
         if mnest.param['spectrum']['bins']:
             temp_spec = np.array([mnest.param['spectrum']['wl_low'],
                                   mnest.param['spectrum']['wl_high'],
@@ -458,11 +479,11 @@ def plot_nest_spec(mnest, cube, solutions=0):
         mnest.param['min_wl'] = float(np.min(mnest.param['spectrum']['wl']))
         mnest.param['max_wl'] = float(np.max(mnest.param['spectrum']['wl']))
 
-        if mnest.param['physics_model_code_language'] != 'Python':
+        if mnest.param.get('physics_model') != 'emulator' and mnest.param['physics_model_code_language'] != 'Python':
             mnest.param['start_c_wl_grid'] = find_nearest(mnest.param['wl_C_grid'], mnest.param['min_wl']) - 35
             mnest.param['stop_c_wl_grid'] = find_nearest(mnest.param['wl_C_grid'], mnest.param['max_wl']) + 35
 
-        # Model on R=500 grid. ``forward`` owns the cloudy/clear mixture.
+        # ``forward`` owns the cloudy/clear mixture.
         wl, model = _forward_plot_spectrum(mnest, cube)
         ax.plot(wl, model, color='#404784', linewidth=1.2, label='Best fit')
 
@@ -545,7 +566,7 @@ def plot_nest_spec(mnest, cube, solutions=0):
             mnest.param['spectrum']['wl'] = temp_spec + 0.0
         mnest.param['min_wl'] = copy.deepcopy(temp_min)
         mnest.param['max_wl'] = copy.deepcopy(temp_max)
-        if mnest.param['physics_model_code_language'] != 'Python':
+        if mnest.param.get('physics_model') != 'emulator' and mnest.param['physics_model_code_language'] != 'Python':
             mnest.param['start_c_wl_grid'] = find_nearest(mnest.param['wl_C_grid'], mnest.param['min_wl']) - 35
             mnest.param['stop_c_wl_grid'] = find_nearest(mnest.param['wl_C_grid'], mnest.param['max_wl']) + 35
 
@@ -599,27 +620,36 @@ def plot_nest_spec(mnest, cube, solutions=0):
 
 
 def plot_contribution(mnest, cube, solutions=0):
-    """Plot full-range molecular contributions once per phase, with corrected data."""
+    """Plot RT molecular contributions or emulator abundance sensitivities per phase."""
     _apply_plot_style()
     param = mnest.param
     numbered = param['obs_numb'] is not None
     observations = mnest._observations() if numbered else [param['spectrum']]
     groups = _phase_groups(mnest, cube)
-    out_dir = os.path.join(param['out_dir'], f'contr_comp_sol{solutions}')
+    emulator = param.get('physics_model') == 'emulator'
+    directory = 'abundance_sensitivity' if emulator else 'contr_comp'
+    out_dir = os.path.join(param['out_dir'], f'{directory}_sol{solutions}')
     os.makedirs(out_dir, exist_ok=True)
     molecules = list(param['fit_molecules'])
-    if param['gas_par_space'] != 'partial_pressure' and param['gas_fill'] is not None:
+    if emulator:
+        molecules = [mol for mol in molecules if mol != param['gas_fill']]
+    elif param['gas_par_space'] != 'partial_pressure' and param['gas_fill'] is not None:
         molecules.append(param['gas_fill'])
     cloud_species = [mol for mol, enabled in (('H2O', param['fit_wtr_cld']),
                                              ('NH3', param['fit_amm_cld'])) if enabled]
-    continuum_label = ' + '.join(cloud_species) + ' cloud' if cloud_species else 'Continuum'
-    continuum_name = '_'.join(cloud_species) + '_cld' if cloud_species else 'continuum'
+    reference_label = ' + '.join(cloud_species) + ' cloud' if cloud_species else 'Continuum'
+    reference_name = '_'.join(cloud_species) + '_cld' if cloud_species else 'continuum'
+    if emulator:
+        reference_label, reference_name = 'Full retrieved model', 'full_model'
     data_markers = ('o', 's', '^', 'D', 'v', 'P', 'X', '<', '>', 'h')
     fig, axes = plt.subplots(len(groups), 1, squeeze=False, sharex=True,
                              figsize=(10., 4. * len(groups)), dpi=150)
     try:
         # Keep contribution flags and plotting grids out of the retrieval state.
         mnest.param = dict(param, contribution=True)
+        if emulator:
+            # Use the nominal mass across curves, including random-error mass priors.
+            mnest.param['Mp_err'] = None
         for panel, (phi, indices) in enumerate(groups.items()):
             ax = axes[panel, 0]
             curves = []
@@ -636,15 +666,16 @@ def plot_contribution(mnest, cube, solutions=0):
                 del native
                 if mol is None:
                     ax.plot(wl, model, color='black', linestyle='--', linewidth=1.7,
-                            alpha=.9, label=continuum_label)
-                    filename = continuum_name
+                            alpha=.9, label=reference_label)
+                    filename = reference_name
                     for mol_wl, mol_model, color in curves:
                         ax.fill_between(mol_wl, np.interp(mol_wl, wl, model), mol_model,
                                         color=color, alpha=.4, linewidth=0.)
                 else:
-                    line, = ax.plot(wl, model, linewidth=1.4, label=mol)
+                    label = f'{mol} reduced' if emulator else mol
+                    line, = ax.plot(wl, model, linewidth=1.4, label=label)
                     curves.append((wl, model, line.get_color()))
-                    filename = mol
+                    filename = f'{mol}_reduced' if emulator else mol
                 np.savetxt(os.path.join(out_dir, filename + suffix + '.dat'),
                            np.column_stack((wl, model)), header=header)
             for obs in indices:
@@ -661,11 +692,13 @@ def plot_contribution(mnest, cube, solutions=0):
             ax.set_ylabel('Albedo' if param['albedo_calc'] else
                           r'Contrast Ratio (F$_p$/F$_{\star}$)' if param['fp_over_fs'] else
                           'Planetary flux [W/m$^2$]')
-            ax.legend(loc='upper left', bbox_to_anchor=(1, 1), frameon=False)
+            ax.legend(loc='upper left', bbox_to_anchor=(1, 1), frameon=False,
+                      title=r'Gas VMR capped at $10^{-10}$' if emulator else None)
         axes[-1, 0].set_xlabel(r'Wavelength [$\mu$m]')
         fig.tight_layout()
         extended = '_extended' if param['mol_custom_wl'] else ''
-        plt.savefig(os.path.join(param['out_dir'], f'Nest_mol_contribution{extended}_sol{solutions}.pdf'))
+        diagnostic = 'abundance_sensitivity' if emulator else 'mol_contribution'
+        plt.savefig(os.path.join(param['out_dir'], f'Nest_{diagnostic}{extended}_sol{solutions}.pdf'))
     finally:
         mnest.param = param
         plt.close(fig)

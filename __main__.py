@@ -69,9 +69,11 @@ class CREATE_SPECTRUM:
         self.param = validate_vmr_composition(self.param)
         self.param = validate_cloud_species_configuration(self.param)
 
-        if not self.param['albedo_calc'] and not self.param['fp_over_fs']:
+        if (not self.param['albedo_calc'] and not self.param['fp_over_fs']
+                and self.param['physics_model'] != 'emulator'):
             self.param = take_star_spectrum(self.param)
         self.param = pre_load_variables(self.param)
+        self.rt_tables, self.network_weights = separate_forward_tables(self.param)
 
         if self.param['verbose']:
             print('Calculating the Planetary Albedo')
@@ -168,7 +170,11 @@ class CREATE_SPECTRUM:
 
         time1 = time.time()
 
-        wl, model = forward(self.param, retrieval_mode=self.param['ret_mode'], albedo_calc=self.param['albedo_calc'], fp_over_fs=self.param['fp_over_fs'], canc_metadata=self.canc_metadata)
+        wl, model = forward(
+            self.param, retrieval_mode=self.param['ret_mode'], albedo_calc=self.param['albedo_calc'],
+            fp_over_fs=self.param['fp_over_fs'], canc_metadata=self.canc_metadata,
+            rt_tables=self.rt_tables, network_weights=self.network_weights,
+        )
 
         time2 = time.time()
         if self.param['verbose']:
@@ -204,6 +210,7 @@ class CREATE_DATASET:
 
     def run_forward(self, parfile):
         self.param = read_parfile(self.param, parfile)
+        self.param['gen_dataset_mode'] = True
         self.param = setup_param_dict(self.param)
         self.param = load_input_spectrum(self.param)
         from ExoReL.__gendataset import GEN_DATASET # type: ignore
