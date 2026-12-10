@@ -26,8 +26,12 @@ class RETRIEVAL:
             self.param = take_star_spectrum(self.param)
 
         if self.param['optimizer'] == 'multinest':
-            from ExoReL.__multinest import MULTINEST # type: ignore
+            from ExoReL.samplers.multinest import MULTINEST # type: ignore
             bayes = MULTINEST(self.param)
+            bayes.run_retrieval()
+        elif self.param['optimizer'] == 'nautilus':
+            from ExoReL.samplers.nautilus import NAUTILUS # type: ignore
+            bayes = NAUTILUS(self.param)
             bayes.run_retrieval()
         else:
             pass
@@ -216,40 +220,3 @@ class CREATE_DATASET:
         from ExoReL.__gendataset import GEN_DATASET # type: ignore
         ob = GEN_DATASET(self.param)
         ob.run()
-
-
-# class TRAIN_NN:
-#     def __init__(self):
-#         param = default_parameters()
-#         param['pkg_dir'] = pkg_dir
-#         self.param = copy.deepcopy(param)
-
-#     def run_training(self, parfile):
-#         config = read_parfile(self.param, parfile)
-#         network_cfg = config.get('network_training')
-#         if not isinstance(network_cfg, dict):
-#             raise RuntimeError('Parfile must contain a "network_training" section with configuration values.')
-
-#         dataset_dir = network_cfg.get('dataset_dir') or config.get('dataset_dir')
-#         output_dir = (
-#             network_cfg.get('output_directory')
-#             or network_cfg.get('output_dir')
-#             or config.get('output_directory')
-#             or config.get('out_dir')
-#         )
-#         if dataset_dir is None or output_dir is None:
-#             raise RuntimeError('Training configuration must provide dataset_dir and output_directory.')
-
-#         cleaned_network_cfg = {
-#             key: value
-#             for key, value in network_cfg.items()
-#             if key not in {'dataset_dir', 'output_dir', 'output_directory'}
-#         }
-
-#         payload = {
-#             'dataset_dir': dataset_dir,
-#             'output_directory': output_dir,
-#             "out_net_name": config.get("out_net_name"),
-#             'network_training': cleaned_network_cfg,
-#         }
-#         run_training(payload)

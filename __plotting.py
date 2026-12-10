@@ -337,7 +337,7 @@ def _plot_grouped_spectra(mnest, cube, solutions):
                                     retrieval_mode=False, return_native=True)
         wl, curve = _smooth_plot_spectrum(*native)
         resolution = 450 if mnest.param.get('physics_model') == 'emulator' else 500
-        axes[panel].plot(wl, curve, color='#404784', lw=1.2, label=f'MAP (R={resolution})')
+        axes[panel].plot(wl, curve, color='#404784', lw=1.2, label=f'Max. likelihood (R={resolution})')
         suffix = '' if len(groups) == 1 else f'_phase{panel}'
         np.savetxt(os.path.join(mnest.param['out_dir'], f'Best_fit{suffix}_sol{solutions}.dat'),
                    np.column_stack((wl, curve)), header=f'wavelength_micron model; phase_deg={np.rad2deg(phi):g}')
@@ -590,7 +590,7 @@ def plot_nest_spec(mnest, cube, solutions=0):
         else:
             ax.set_ylabel('Planetary flux [W/m$^2$]')
 
-    # Numbered observations share a panel when their MAP phase angles match.
+    # Numbered observations share a panel when their maximum-likelihood phase angles match.
     else:
         fig, axs, residual_axes, qq_axes, density_axes, standardized_axes = _plot_grouped_spectra(
             mnest, cube, solutions,
@@ -754,8 +754,10 @@ def chemistry_posterior_bands(mnest, solutions=0, *, include_clouds=False):
         samples = np.loadtxt(sample_path, ndmin=2)
     else:
         prefix = os.path.join(param['out_dir'], param.get('name_p', '') + '_')
+        # Per-mode chains exist only for multimodal runs, which always write
+        # solution1.txt; a lone solution0.txt is left over from an earlier run.
         posterior_path = prefix + f'solution{solutions}.txt'
-        if not os.path.isfile(posterior_path) and solutions == 0:
+        if solutions == 0 and not os.path.isfile(prefix + 'solution1.txt'):
             posterior_path = prefix + '.txt'
         if not os.path.isfile(posterior_path):
             return None
@@ -851,7 +853,7 @@ def chemistry_posterior_bands(mnest, solutions=0, *, include_clouds=False):
 
 def _draw_chemistry_profile(ax, param, *, secondary_axis=True, report=False,
                             molecule_colors=None, credible_bands=None, use_median=False):
-    """Draw MAP profiles, or pointwise posterior medians with credible bands."""
+    """Draw maximum-likelihood profiles, or pointwise posterior medians with credible bands."""
     # Paul Tol's colour-blind-safe muted palette, retaining the requested H2O
     # blue. Neutral colors remain reserved for surface and cloud boundaries.
     # https://sronpersonalpages.nl/~pault/
@@ -1008,7 +1010,7 @@ def _draw_chemistry_profile(ax, param, *, secondary_axis=True, report=False,
 
 def _draw_cloud_density(ax, param, *, secondary_axis=True, credible_bands=None,
                         use_median=False):
-    """Draw MAP or posterior median cloud densities with optional 1-sigma bands."""
+    """Draw maximum-likelihood or posterior median cloud densities with optional 1-sigma bands."""
     cloud_profiles = []
     pressure = np.asarray(param['P'], dtype=float)
     temperature = np.broadcast_to(np.asarray(param['T'], dtype=float), pressure.shape)
@@ -1091,7 +1093,7 @@ def _draw_cloud_density(ax, param, *, secondary_axis=True, credible_bands=None,
 
 
 def plot_chemistry(param, solutions=0):
-    """Plot MAP chemistry without uncertainty bands, plus clouds and molecular mass.
+    """Plot maximum-likelihood chemistry without uncertainty bands, plus clouds and molecular mass.
 
     Parameters
     - param: Parameter dictionary containing atmospheric structure, fitted molecules
@@ -1709,7 +1711,7 @@ def plot_atmosphere(mnest, bestfit_cube, solutions=0, *, chemistry_bands=None):
     Chemistry curves are pointwise posterior medians within their original
     1-sigma credible bands, truncated at the plotted surface.
     Cloud curves and chemistry cloud-boundary markers use posterior medians.
-    PT retains the MAP profile. Surface lines mark the
+    PT retains the maximum-likelihood profile. Surface lines mark the
     posterior median P0, with its central 1-sigma interval shaded in all panels.
     Cloud density bands show central 1-sigma posterior intervals per phase,
     including zero-density draws, and stop at the median surface pressure.
@@ -1996,13 +1998,13 @@ def plot_mass_radius(mnest, cube, solutions=0, sigma=None):
 
 
 def elpd_loo_stats(mnest, parameters, solutions=0, cube=None):
-    """Joint PSIS-LOO statistics, with wavelength diagnostics grouped by MAP phase."""
+    """Joint PSIS-LOO statistics, with wavelength diagnostics grouped by maximum-likelihood phase."""
     print('\n#### EXECUTING CROSS VALIDATION LEAVE-ONE-OUT STATISTICS ####')
     _apply_plot_style()
     param = mnest.param
     numbered = param.get('obs_numb') is not None
     if numbered and cube is None and (param['fit_phi'] or param.get('offset_to_fit')):
-        raise ValueError('ELPD plots require the MAP parameters for fitted phases and offsets.')
+        raise ValueError('ELPD plots require the maximum-likelihood parameters for fitted phases and offsets.')
     observations = mnest._observations() if numbered else [param['spectrum']]
     grid, order = _posterior_observation_grid(mnest, observations)
     phases = _phase_groups(mnest, cube)
@@ -2154,10 +2156,12 @@ def elpd_loo_stats(mnest, parameters, solutions=0, cube=None):
 
 
 @_isolate_posterior_plot_style
-def plot_posteriors(mnest, prefix, multinest_results, parameters, mds_orig):
+def plot_posteriors(mnest, prefix, results, parameters, mds_orig):
     """Plot posterior traces and corner plots (single or multi-mode).
 
-    - Uses the MultiNest outputs at `prefix` to build weighted samples.
+    - ``results`` provides ``get_data()`` (weight, -2 lnL, parameters) and
+      ``get_stats()`` in the pymultinest Analyzer format, for any sampler.
+    - Multimodal runs read the per-mode samples from MultiNest's `post_separate.dat`.
     - Produces the same filenames as before for compatibility:
       `Nest_trace.pdf`, `Nest_posteriors.pdf`, and per-solution files when multimodal.
     - Keeps behavior for gas parameter conversion to VMR when applicable.
@@ -2167,7 +2171,6 @@ def plot_posteriors(mnest, prefix, multinest_results, parameters, mds_orig):
     import json
     import numpy as np
     import matplotlib.pyplot as plt
-    import pymultinest
     from numpy import log
     from scipy.stats import gaussian_kde
     from scipy.ndimage import gaussian_filter as norm_kde
@@ -2450,7 +2453,7 @@ def plot_posteriors(mnest, prefix, multinest_results, parameters, mds_orig):
     
     def _store_nest_solutions():
             NEST_out = {'solutions': {}}
-            NEST_stats = multinest_results.get_stats()
+            NEST_stats = results.get_stats()
             NEST_out['NEST_stats'] = NEST_stats
             NEST_out['global_logE'] = (NEST_out['NEST_stats']['global evidence'], NEST_out['NEST_stats']['global evidence error'])
 
@@ -2504,7 +2507,7 @@ def plot_posteriors(mnest, prefix, multinest_results, parameters, mds_orig):
                         'value': q_50,
                         'sigma_m': q_50 - q_16,
                         'sigma_p': q_84 - q_50,
-                        'nest_map': NEST_stats['modes'][nmode]['maximum a posterior'][idx],
+                        'max_likelihood': NEST_stats['modes'][nmode]['maximum'][idx],
                         'mean': NEST_stats['modes'][nmode]['mean'][idx],
                         'nest_sigma': NEST_stats['modes'][nmode]['sigma'][idx],
                         'trace': trace,
@@ -2765,8 +2768,7 @@ def plot_posteriors(mnest, prefix, multinest_results, parameters, mds_orig):
 
     print('\nGenerating the Posterior Distribution Functions (PDFs) plot')
 
-    a = pymultinest.Analyzer(n_params=len(parameters), outputfiles_basename=prefix, verbose=False)
-    raw_data = np.atleast_2d(a.get_data())
+    raw_data = np.atleast_2d(results.get_data())
     if raw_data.shape[1] != len(parameters) + 2:
         raise ValueError('Posterior sample columns do not match the retrieval parameters.')
     single_gas = len(mnest.param['fit_molecules']) + (mnest.param['gas_fill'] is not None) == 1
@@ -2798,10 +2800,9 @@ def plot_posteriors(mnest, prefix, multinest_results, parameters, mds_orig):
 
     # Single-mode
     if mds_orig < 2:
-        # Read MultiNest data through Analyzer to be robust
         data = _posteriors_gas_to_vmr(raw_data)
         np.savetxt(prefix + '_PostProcess.txt', data)
-        s = a.get_stats()
+        s = results.get_stats()
         order = data[:, 1].argsort()[::-1]
         samples = data[order, 2:]
         weights = data[order, 0]

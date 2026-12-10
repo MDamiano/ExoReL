@@ -8,7 +8,7 @@
 Includes:
 * A routine to generate single reflection and emission spectrum with and without noise and errorbars;
 * A routine to generate datasets of reflection/emission spectra using Sobol or random sequencing;
-* A retrieval routine based on nested sampling (i.e. MultiNest).
+* A retrieval routine based on nested sampling (i.e. MultiNest or Nautilus).
 
 ## Authors
 * [Mario Damiano](https://mdamiano.github.io/) (Jet Propulsion Laboratory, California Institute of Technology)
@@ -115,6 +115,17 @@ To run the retrieval mode you need to have the MultiNest libraries installed in 
 
 `mpirun -np 10 python exorel_retrieval.py`
 
+Alternatively, set `"optimizer": "nautilus"` to sample with [Nautilus](https://github.com/johannesulf/nautilus)
+(`pip install nautilus-sampler h5py`). Nautilus runs in parallel with multiprocessing instead of MPI:
+set `"n_cpus"` in the parameter file and run the script with plain `python` (not `mpirun`). Guard the
+script with `if __name__ == "__main__":`, which multiprocessing requires on macOS. `nlive_p` sets the
+number of live points, and `nautilus_f_live`, `nautilus_n_eff`, and `nautilus_resume` control the
+stopping criteria and checkpointing. Resuming stops with an error if the checkpoint was written with a
+different number of fitted parameters or `nlive_p`. Other changes (priors, data, model) are not detected,
+so delete `<name>_checkpoint.hdf5` or use a new output directory after changing the setup. The reported log-evidence uncertainty is Nautilus's statistical estimate, 1/√N_eff; check for
+systematic errors by re-running with a different `nlive_p`. With `multimodal` enabled, separate posterior modes are
+identified after sampling and reported as individual solutions, with local evidences, as for MultiNest.
+
 You can generate a dataset of spectra (see `examples/gen_par.json`) with:
 
 `import ExoReL`
@@ -211,6 +222,7 @@ In case `pymultinest` finds multiple solutions, ExoReL will automatically plot t
 * Tokadjian et al. 2024, [The Detectability of CH<sub>4</sub>/CO<sub>2</sub>/CO and N<sub>2</sub>O Biosignatures Through Reflection Spectroscopy of Terrestrial Exoplanets](https://iopscience.iop.org/article/10.3847/1538-3881/ad88eb), AJ, 168, 292.
 * Damiano et al. 2025, [Effects of planetary mass uncertainties on the interpretation of the reflectance spectra of Earth-like exoplanets](https://iopscience.iop.org/article/10.3847/1538-3881/ada610), AJ, 169, 97.
 * Burr et al. 2026, [Retrieving the Red Edge on Earth-like Planets with Heterogeneous Clouds and Surfaces](https://iopscience.iop.org/article/10.3847/1538-4357/ae563d), ApJ, 1001, 222.
+* Burri et al. 2026, [Distinguishing N<sub>2</sub>-dominated from O<sub>2</sub>-dominated Atmospheres on Terrestrial Exoplanets with Reflected-light Spectroscopy](https://iopscience.iop.org/article/10.3847/1538-3881/aeb938), AJ, 172, 325.
 
 ## Acknowledgement
 The research was carried out at the Jet Propulsion Laboratory, California Institute of Technology, under a contract with the National Aeronautics and Space Administration (80NM0018D0004).
