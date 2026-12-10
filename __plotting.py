@@ -2154,10 +2154,12 @@ def elpd_loo_stats(mnest, parameters, solutions=0, cube=None):
 
 
 @_isolate_posterior_plot_style
-def plot_posteriors(mnest, prefix, multinest_results, parameters, mds_orig):
+def plot_posteriors(mnest, prefix, results, parameters, mds_orig):
     """Plot posterior traces and corner plots (single or multi-mode).
 
-    - Uses the MultiNest outputs at `prefix` to build weighted samples.
+    - ``results`` provides ``get_data()`` (weight, -2 lnL, parameters) and
+      ``get_stats()`` in the pymultinest Analyzer format, for any sampler.
+    - Multimodal runs read the per-mode samples from MultiNest's `post_separate.dat`.
     - Produces the same filenames as before for compatibility:
       `Nest_trace.pdf`, `Nest_posteriors.pdf`, and per-solution files when multimodal.
     - Keeps behavior for gas parameter conversion to VMR when applicable.
@@ -2167,7 +2169,6 @@ def plot_posteriors(mnest, prefix, multinest_results, parameters, mds_orig):
     import json
     import numpy as np
     import matplotlib.pyplot as plt
-    import pymultinest
     from numpy import log
     from scipy.stats import gaussian_kde
     from scipy.ndimage import gaussian_filter as norm_kde
@@ -2450,7 +2451,7 @@ def plot_posteriors(mnest, prefix, multinest_results, parameters, mds_orig):
     
     def _store_nest_solutions():
             NEST_out = {'solutions': {}}
-            NEST_stats = multinest_results.get_stats()
+            NEST_stats = results.get_stats()
             NEST_out['NEST_stats'] = NEST_stats
             NEST_out['global_logE'] = (NEST_out['NEST_stats']['global evidence'], NEST_out['NEST_stats']['global evidence error'])
 
@@ -2765,8 +2766,7 @@ def plot_posteriors(mnest, prefix, multinest_results, parameters, mds_orig):
 
     print('\nGenerating the Posterior Distribution Functions (PDFs) plot')
 
-    a = pymultinest.Analyzer(n_params=len(parameters), outputfiles_basename=prefix, verbose=False)
-    raw_data = np.atleast_2d(a.get_data())
+    raw_data = np.atleast_2d(results.get_data())
     if raw_data.shape[1] != len(parameters) + 2:
         raise ValueError('Posterior sample columns do not match the retrieval parameters.')
     single_gas = len(mnest.param['fit_molecules']) + (mnest.param['gas_fill'] is not None) == 1
@@ -2798,10 +2798,9 @@ def plot_posteriors(mnest, prefix, multinest_results, parameters, mds_orig):
 
     # Single-mode
     if mds_orig < 2:
-        # Read MultiNest data through Analyzer to be robust
         data = _posteriors_gas_to_vmr(raw_data)
         np.savetxt(prefix + '_PostProcess.txt', data)
-        s = a.get_stats()
+        s = results.get_stats()
         order = data[:, 1].argsort()[::-1]
         samples = data[order, 2:]
         weights = data[order, 0]

@@ -124,7 +124,7 @@ def default_parameters():
     param['obs_numb'] = None  # Number of observations to be taken into account during retrieval
     param['reference_spec'] = None  # Spectrum key whose baseline stays fixed
     param['offset_to_fit'] = []  # Spectrum keys with positive offsets added to their data
-    param['optimizer'] = None  # Which optimizer to use during retrieval. 'multinest' is the only possibility currently
+    param['optimizer'] = None  # Which optimizer to use during retrieval: 'multinest' or 'nautilus'
     param['gen_dataset_mode'] = False
     param['resume_dataset'] = False  # Reuse dataset.csv and generate only unfinished samples
     param['save_clear_spectrum'] = False  # Save noiseless clear spectra alongside dataset outputs
@@ -136,9 +136,16 @@ def default_parameters():
     param['multimodal'] = True
     param['max_modes'] = 100
     param['ev_tolerance'] = 0.5
-    param['nlive_p'] = 2000
+    param['nlive_p'] = 2000  # Number of live points (also used by Nautilus)
     param['multinest_resume'] = True
     param['multinest_verbose'] = False
+
+    #### [NAUTILUS_PAR] ####
+    param['n_cpus'] = 1  # Number of processes for Nautilus sampling and posterior spectra
+    param['nautilus_f_live'] = 0.01  # Maximum live-set evidence fraction before stopping
+    param['nautilus_n_eff'] = 10000  # Minimum effective posterior sample size
+    param['nautilus_resume'] = True  # Checkpoint to and resume from <name>_checkpoint.hdf5 (requires h5py)
+    param['nautilus_verbose'] = False
 
     #### [Plotting_Options_PAR] ####
     param['wl_native'] = False  # use the opacity wl grid for the output
@@ -374,6 +381,11 @@ def setup_param_dict(param):
     if param['optimizer'] == 'multinest':
         param['nlive_p'] = int(param['nlive_p'])
         param['max_modes'] = int(param['max_modes'])
+    elif param['optimizer'] == 'nautilus':
+        for key in ('nlive_p', 'n_cpus', 'nautilus_n_eff'):
+            param[key] = int(param[key])
+        if param['n_cpus'] < 1:
+            raise ValueError("'n_cpus' must be a positive integer.")
     elif param['optimizer'] == 'sobol' or param['optimizer'] == 'random':
         param['n_spectra'] = int(param['n_spectra'])
     else:

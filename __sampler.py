@@ -34,24 +34,11 @@ if MPIimport:
 else:
     print('MPI disabled')
 
-# checking for multinest library
-try:
-    import pymultinest
+class BAYESIAN_SAMPLER:
+    """Sampler-independent retrieval model, likelihood, and post-processing.
 
-    multinest_import = True
-except:
-    multinest_import = False
-
-if multinest_import:
-    if MPIrank == 1:
-        from pymultinest.run import lib_mpi
-
-        print('MultiNest library: "' + str(lib_mpi) + '" correctly loaded.')
-else:
-    raise ImportError ('ERRORS OCCURRED - Check your MultiNest installation.')
-
-
-class MULTINEST:
+    Subclasses run a specific sampler and pass its results to ``postprocess``.
+    """
     rt_tables = None
     network_weights = None
 
@@ -230,7 +217,7 @@ class MULTINEST:
             except Exception:
                 pass
 
-            if MPIimport:
+            if MPIimport and MPIsize > 1:
                 MPI.COMM_WORLD.Abort(1)
 
             raise
@@ -421,248 +408,6 @@ class MULTINEST:
             cube[par] = uniform_prior(self.param, 'offset', cube[par])
             par += 1
 
-    def run_retrieval(self):
-        is_root = (not MPIimport) or MPIrank == 0
-
-        if is_root:
-            os.makedirs(self.param['out_dir'], exist_ok=True)
-            copy_parfile_to_output(self.param)
-
-            print(f"Running ExoReL – version {__version__}")
-            # check if the run is done, in case clean c meta files
-            if not os.path.isfile(self.param['out_dir'] + self.param['name_p'] + '_params.json'):
-                clean_c_files(self.param['pkg_dir'])
-            if self.param['rocky']:
-                print('Using ExoReL-R for small planets')
-                if self.param['gas_par_space'] in ('clr', 'centered_log_ratio'):
-                    print('Using modified priors: ' + str(self.param['mod_prior']))
-            else:
-                print('Using ExoReL-R for giant gaseous planets')
-
-        parameters, n_params = retrieval_par_and_npar(self.param)
-        self.param['fitting_parameters'] = parameters
-        ppf = None
-        if self.param['gas_par_space'] in ('clr', 'centered_log_ratio') and self.param['mod_prior']:
-            ppf = np.loadtxt(self.param['pkg_dir'] + 'forward_mod/Data/prior/prior_cube_' + str(len(self.param['fit_molecules'])) + 'gas.dat')
-
-        if self.param['physics_model'] == 'dataset':
-            # Update retrieval ranges to dataset min/max and validate coverage
-            if is_root:
-                self.param = adjust_ranges_from_dataset(self.param)
-
-        if MPIimport and MPIsize > 1:
-            MPI.COMM_WORLD.Barrier()  # wait for everybody to synchronize here
-            self.param = MPI.COMM_WORLD.bcast(self.param, root=0)
-            self.rt_tables = MPI.COMM_WORLD.bcast(self.rt_tables, root=0)
-            if self.param.get('AI_acceleration') or self.param['physics_model'] == 'emulator':
-                weights = MPI.COMM_WORLD.bcast(self.network_weights, root=0)
-                if not is_root:
-                    self.network_weights = weights
-                del weights
-            MPI.COMM_WORLD.Barrier()  # wait for everybody to synchronize here
-
-        def loglike(cube, ndim, nparams):
-            return self._prior_loglike(cube, ndim, nparams, clr_ppf=ppf)
-
-        if is_root:
-            time1 = time.time()
-
-        pymultinest.run(LogLikelihood=loglike,
-                        Prior=None,
-                        log_zero=-1e100,
-                        n_dims=n_params,
-                        multimodal=self.param['multimodal'],
-                        max_modes=self.param['max_modes'],
-                        outputfiles_basename=self.param['out_dir'] + self.param['name_p'] + '_',
-                        importance_nested_sampling=False,
-                        evidence_tolerance=self.param['ev_tolerance'],
-                        n_live_points=self.param['nlive_p'],
-                        resume=self.param['multinest_resume'],
-                        verbose=self.param['multinest_verbose'],
-                        init_MPI=False)
-
-        if is_root:  # Plot Nest_spectrum
-            time2 = time.time()
-            elapsed((time2 - time1) * (10 ** 9))
-
-        prefix = self.param['out_dir'] + self.param['name_p'] + '_'
-        if is_root:
-            json.dump(parameters, open(prefix + 'params.json', 'w'))  # save parameter names
-
-        ### POST-PROCESSING ###
-        self.param['model_n_par'] = len(parameters)
-        multinest_results = pymultinest.Analyzer(n_params=self.param['model_n_par'], outputfiles_basename=prefix, verbose=False)
-
-        if is_root:
-            s = multinest_results.get_stats()
-            # Non-multimodal MultiNest runs can expose only global statistics.
-            mds_orig = max(1, len(s['modes']))
-            if self.param['filter_multi_solutions'] and s['modes']:
-                s, mds = self.filter_pymultinest_modes(multinest_results)
-            else:
-                mds = mds_orig
-            
-            if self.param['multimodal'] and mds_orig > 1:
-                self.store_nest_solutions(prefix)
-
-        if MPIimport and MPIsize > 1:
-            MPI.COMM_WORLD.Barrier()  # wait for everybody to synchronize here
-            mds_orig = MPI.COMM_WORLD.bcast(mds_orig if MPIrank == 0 else None, root=0)
-
-        posterior_files = ['posterior_wavelength_grid.dat']
-        for mode_idx in range(mds_orig):
-            posterior_files.extend(f'{name}_sol{mode_idx}.dat' for name in (
-                'loglike_per_datapoint', 'random_samples', 'parameters_samples',
-            ))
-            if self.param['fit_T'] and self.param['PT_profile_type'] == 'parametric':
-                posterior_files.append(f'random_temp_samples_sol{mode_idx}.dat')
-        grid_path = self.param['out_dir'] + 'posterior_wavelength_grid.dat'
-        pending_grid = grid_path + '.pending'
-        check_files = False
-        if is_root:
-            check_files = all(os.path.exists(self.param['out_dir'] + name) for name in posterior_files)
-            if check_files:
-                oldest_output = min(os.path.getmtime(self.param['out_dir'] + name) for name in posterior_files)
-                chains = [prefix + '.txt'] if mds_orig == 1 else [prefix + 'post_separate.dat']
-                check_files = all(os.path.getmtime(path) <= oldest_output for path in chains)
-        if MPIimport and MPIsize > 1:
-            check_files = MPI.COMM_WORLD.bcast(check_files if is_root else None, root=0)
-
-        if self.param['calc_likelihood_data'] and not check_files:
-            # Publish the grid only after every mode/rank has been merged.
-            if is_root and os.path.exists(grid_path):
-                os.remove(grid_path)
-            self.calc_spectra(prefix, mds_orig)
-
-            if MPIimport and MPIsize > 1:
-                MPI.COMM_WORLD.Barrier()  # wait for everybody to synchronize here
-
-            if is_root:
-                loglike_dir = []
-                for mode_idx in range(0, mds_orig):
-                    loglike_dir.append(self.param['out_dir'] + f'loglikelihood_per_datapoint_sol{mode_idx}/')
-                for idx, folder in enumerate(loglike_dir):
-                    rank_0 = np.loadtxt(folder + 'loglike_0.dat', ndmin=2)
-                    rank_0_spec = np.loadtxt(folder + 'samples_0.dat', ndmin=2)
-                    rank_0_par = np.loadtxt(folder + 'samples_par_0.dat', ndmin=2)
-                    if self.param['fit_T'] and self.param['PT_profile_type'] == 'parametric':
-                        rank_0_temp = np.loadtxt(folder + 'temp_samples_0.dat', ndmin=2)
-                    for i in range(1, MPIsize):
-                        rank_n = np.loadtxt(folder + f'loglike_{i}.dat', ndmin=2)
-                        rank_n_spec = np.loadtxt(folder + f'samples_{i}.dat', ndmin=2)
-                        rank_n_par = np.loadtxt(folder + f'samples_par_{i}.dat', ndmin=2)
-                        if not np.array_equal(rank_0_spec[:, 0], rank_n_spec[:, 0]):
-                            raise ValueError('Posterior wavelength grids differ between MPI ranks.')
-                        rank_0 = np.concatenate((rank_0, rank_n), axis=0)
-                        rank_0_spec = np.concatenate((rank_0_spec, rank_n_spec[:, 1:]), axis=1)
-                        rank_0_par = np.concatenate((rank_0_par, rank_n_par), axis=0)
-                        if self.param['fit_T'] and self.param['PT_profile_type'] == 'parametric':
-                            rank_n_temp = np.loadtxt(folder + f'temp_samples_{i}.dat', ndmin=2)
-                            rank_0_temp = np.concatenate((rank_0_temp, rank_n_temp[:, 1:]), axis=1)
-                    np.savetxt(self.param['out_dir'] + f'loglike_per_datapoint_sol{idx}.dat', rank_0)
-                    np.savetxt(self.param['out_dir'] + f'random_samples_sol{idx}.dat', rank_0_spec)
-                    np.savetxt(self.param['out_dir'] + f'parameters_samples_sol{idx}.dat', rank_0_par)
-                    if self.param['fit_T'] and self.param['PT_profile_type'] == 'parametric':
-                        np.savetxt(self.param['out_dir'] + f'random_temp_samples_sol{idx}.dat', rank_0_temp)
-                        del rank_0_temp
-                    shutil.rmtree(folder)
-
-                    self.param['spec_sample'] = rank_0_spec + 0.0
-                    del rank_0, rank_0_spec, rank_0_par
-                os.replace(pending_grid, grid_path)
-        elif self.param['calc_likelihood_data'] and check_files:
-            if is_root:
-                print('\nPosterior sample files and wavelength grid already exist. Skipping likelihood per data point calculation.')
-
-        if is_root:
-            for obs, observation in enumerate(self._observations()):
-                columns = ['wl', 'Fplanet', 'error_p']
-                if self.param['spectrum']['bins']:
-                    columns = ['wl_low', 'wl_high'] + columns
-                suffix = '' if self.param['obs_numb'] is None else str(obs)
-                np.savetxt(self.param['out_dir'] + f'data_spectrum{suffix}.dat',
-                           np.column_stack([observation[key] for key in columns]))
-
-            ### PRODUCE PLOTS FROM HERE ###
-            cube = np.ones((n_params, mds))
-            for i in range(0, mds):
-                if self.param['plot_models'] or self.param['plot_elpd_stats']:
-                    cube[:, i] = list(s['modes'][i]['maximum a posterior'])
-                if self.param['plot_models']:
-                    print(f"\nPlotting solution {i + 1} of {mds} with log-evidence: {s['modes'][i]['local log-evidence']:.2f}\n")
-
-                    plot_nest_spec(self, cube[:, i], solutions=i)
-                    plot_chemistry(self.param, solutions=i)
-                    if self.param['rocky']:
-                        plot_mass_radius(self, cube[:, i], solutions=i, sigma=s['modes'][i]['sigma'])
-                    if self.param['surface_albedo_parameters'] > 1:
-                        plot_surface_albedo(self.param, solutions=i, sigma=s['modes'][i]['sigma'])
-
-                    if os.path.exists(self.param['out_dir'] + f'random_temp_samples_sol{i}.dat') and self.param['fit_T'] and self.param['PT_profile_type'] == 'parametric':
-                        plot_PT_profile(self, cube[:, i], solutions=i)
-                        plot_atmosphere(self, cube[:, i], solutions=i)
-                    elif self.param['fit_T'] and self.param['PT_profile_type'] == 'parametric':
-                        print('\nTo plot P-T profiles, the calculation of the temperatures samples must be enabled (calc_likelihood_data = True).')
-
-                    plot_contribution(self, cube[:, i], solutions=i)
-
-                if self.param['plot_elpd_stats']:
-                    if os.path.exists(self.param['out_dir'] + f'loglike_per_datapoint_sol{i}.dat') and os.path.exists(self.param['out_dir'] + f'parameters_samples_sol{i}.dat'):
-                        elpd_loo_stats(self, parameters, solutions=i, cube=cube[:, i])
-                    else:
-                        print('\nTo plot elpd statistics, the calculation of the likelihood per data point must be enabled (calc_likelihood_data = True).')
-
-            if self.param['plot_posterior']:
-                # Delegate posterior plotting to centralized plotting module
-                plot_posteriors(self, prefix, multinest_results, parameters, mds_orig)
-
-        if is_root:
-            summary_stats = multinest_results.get_stats()
-            if not summary_stats['modes']:
-                summary_stats['modes'] = [{
-                    'local log-evidence': summary_stats.get('global evidence', np.nan),
-                    'local log-evidence error': summary_stats.get('global evidence error', np.nan),
-                }]
-            write_stats_summary_files(self.param, prefix, summary_stats, len(parameters))
-
-        # Keep MPI available for subsequent retrievals in this Python process.
-        # mpi4py finalizes it at process exit when it owns initialization.
-
-
-    def filter_pymultinest_modes(self, mres):
-        s = mres.get_stats()
-        mds = len(s['modes'])
-        if mds == 1:
-            return s, mds
-
-        max_ev, max_idx = -np.inf, 0
-        for i in range(mds):
-            if s['modes'][i]['local log-evidence'] > max_ev:
-                max_ev = s['modes'][i]['local log-evidence'] + 0.0
-                max_idx = i
-
-        filtered_modes = [s['modes'][max_idx]]
-        filtered_modes[-1]['index'] = len(filtered_modes) - 1
-        for i in range(mds):
-            if (
-                i != max_idx
-                and max_ev - s['modes'][i]['local log-evidence']
-                < MULTI_SOLUTION_DELTA_LOG_EVIDENCE_THRESHOLD
-            ):
-                filtered_modes.append(s['modes'][i])
-                filtered_modes[-1]['index'] = len(filtered_modes) - 1
-
-        s['modes'] = filtered_modes
-
-        filtered_count = mds - len(s['modes'])
-        if filtered_count > 0:
-            print(
-                f"\n{filtered_count} modes have been filtered due to low "
-                "significance"
-            )
-        return s, len(s['modes'])
-
-
     def cube_to_param(self, cube, n_obs=0, prepare_atmosphere=True):
         """Decode a cube, optionally preparing the atmospheric column.
 
@@ -678,8 +423,14 @@ class MULTINEST:
         self.param = prepare(base_param, evaluation=evaluation, core_number=None)
 
 
-    def calc_spectra(self, prefix, mds_orig):
-        """Evaluate each observed grid, saving models/likelihoods in wavelength order."""
+    def calc_spectra(self, prefix, mds_orig, rank=None, size=None):
+        """Evaluate each observed grid, saving models/likelihoods in wavelength order.
+
+        ``rank``/``size`` select this worker's share of the posterior draws;
+        they default to the MPI rank and size.
+        """
+        rank = MPIrank if rank is None else rank
+        size = MPIsize if size is None else size
         def sample_from_weighted_distr(x, w, m, rng=None):
             rng = np.random.default_rng() if rng is None else rng
             x = np.asarray(x)
@@ -695,7 +446,7 @@ class MULTINEST:
             idx = rng.choice(len(x), size=m, replace=True, p=p)
             return x[idx, :]
 
-        if MPIrank == 0:
+        if rank == 0:
             print('\nCalculating the likelihood per data point')
 
         observations = self._observations()
@@ -721,11 +472,11 @@ class MULTINEST:
         n_samples = int(self.param['n_likelihood_data'])
         if n_samples <= 0:
             raise ValueError("'n_likelihood_data' must be a positive integer.")
-        if n_samples < MPIsize:
+        if n_samples < size:
             raise ValueError(
-                "'n_likelihood_data' must be at least the number of MPI ranks."
+                "'n_likelihood_data' must be at least the number of workers."
             )
-        if MPIrank == 0:
+        if rank == 0:
             np.savetxt(self.param['out_dir'] + 'posterior_wavelength_grid.dat.pending',
                        grid, fmt=formats, header=header)
 
@@ -756,9 +507,9 @@ class MULTINEST:
                 rng=np.random.default_rng(42),
             )
 
-            base_per_rank, extra = divmod(n_samples, MPIsize)
-            local_n = base_per_rank + (1 if MPIrank < extra else 0)
-            start_idx = MPIrank * base_per_rank + min(MPIrank, extra)
+            base_per_rank, extra = divmod(n_samples, size)
+            local_n = base_per_rank + (1 if rank < extra else 0)
+            start_idx = rank * base_per_rank + min(rank, extra)
             stop_idx = start_idx + local_n
 
             samples = np.zeros((wl_len, local_n + 1))
@@ -828,14 +579,49 @@ class MULTINEST:
                     temp_samples[0, i + 1] = pressure[-1]
                     temp_samples[1, i + 1] = temperature[-1]
 
-            np.savetxt(loglike_dir + 'loglike_' + str(MPIrank) + '.dat', loglike_data)
-            np.savetxt(loglike_dir + 'samples_' + str(MPIrank) + '.dat', samples)
-            np.savetxt(loglike_dir + 'samples_par_' + str(MPIrank) + '.dat', sample_par[start_idx:stop_idx, :])
+            np.savetxt(loglike_dir + 'loglike_' + str(rank) + '.dat', loglike_data)
+            np.savetxt(loglike_dir + 'samples_' + str(rank) + '.dat', samples)
+            np.savetxt(loglike_dir + 'samples_par_' + str(rank) + '.dat', sample_par[start_idx:stop_idx, :])
             if self.param['fit_T'] and self.param['PT_profile_type'] == 'parametric':
-                np.savetxt(loglike_dir + 'temp_samples_' + str(MPIrank) + '.dat', temp_samples)
+                np.savetxt(loglike_dir + 'temp_samples_' + str(rank) + '.dat', temp_samples)
+
+
+    def filter_modes(self, s):
+        """Keep the highest-evidence mode and those within the significance threshold."""
+        mds = len(s['modes'])
+        if mds == 1:
+            return s, mds
+
+        max_ev, max_idx = -np.inf, 0
+        for i in range(mds):
+            if s['modes'][i]['local log-evidence'] > max_ev:
+                max_ev = s['modes'][i]['local log-evidence'] + 0.0
+                max_idx = i
+
+        filtered_modes = [s['modes'][max_idx]]
+        filtered_modes[-1]['index'] = len(filtered_modes) - 1
+        for i in range(mds):
+            if (
+                i != max_idx
+                and max_ev - s['modes'][i]['local log-evidence']
+                < MULTI_SOLUTION_DELTA_LOG_EVIDENCE_THRESHOLD
+            ):
+                filtered_modes.append(s['modes'][i])
+                filtered_modes[-1]['index'] = len(filtered_modes) - 1
+
+        s['modes'] = filtered_modes
+
+        filtered_count = mds - len(s['modes'])
+        if filtered_count > 0:
+            print(
+                f"\n{filtered_count} modes have been filtered due to low "
+                "significance"
+            )
+        return s, len(s['modes'])
 
 
     def store_nest_solutions(self, prefix):
+        """Split ``post_separate.dat`` into one ``solution{i}.txt`` chain per mode."""
         modes = []
         modes_weights = []
         modes_loglike = []
@@ -877,3 +663,200 @@ class MULTINEST:
             fl[:, 1] = np.asarray(modes_loglike[nmode])
             fl[:, 2:] = modes_array[nmode]
             np.savetxt(prefix + 'solution' + str(nmode) + '.txt', fl)
+
+    @staticmethod
+    def _is_root():
+        return (not MPIimport) or MPIrank == 0
+
+    @staticmethod
+    def _barrier():
+        if MPIimport and MPIsize > 1:
+            MPI.COMM_WORLD.Barrier()
+
+    @staticmethod
+    def _bcast(value):
+        if MPIimport and MPIsize > 1:
+            return MPI.COMM_WORLD.bcast(value if MPIrank == 0 else None, root=0)
+        return value
+
+    def _prepare_run(self):
+        """Shared retrieval setup; return fitted parameters, their count, and the CLR prior table."""
+        is_root = self._is_root()
+
+        if is_root:
+            os.makedirs(self.param['out_dir'], exist_ok=True)
+            copy_parfile_to_output(self.param)
+
+            print(f"Running ExoReL – version {__version__}")
+            # check if the run is done, in case clean c meta files
+            if not os.path.isfile(self.param['out_dir'] + self.param['name_p'] + '_params.json'):
+                clean_c_files(self.param['pkg_dir'])
+            if self.param['rocky']:
+                print('Using ExoReL-R for small planets')
+                if self.param['gas_par_space'] in ('clr', 'centered_log_ratio'):
+                    print('Using modified priors: ' + str(self.param['mod_prior']))
+            else:
+                print('Using ExoReL-R for giant gaseous planets')
+
+        parameters, n_params = retrieval_par_and_npar(self.param)
+        self.param['fitting_parameters'] = parameters
+        ppf = None
+        if self.param['gas_par_space'] in ('clr', 'centered_log_ratio') and self.param['mod_prior']:
+            ppf = np.loadtxt(self.param['pkg_dir'] + 'forward_mod/Data/prior/prior_cube_' + str(len(self.param['fit_molecules'])) + 'gas.dat')
+
+        if self.param['physics_model'] == 'dataset':
+            # Update retrieval ranges to dataset min/max and validate coverage
+            if is_root:
+                self.param = adjust_ranges_from_dataset(self.param)
+
+        if MPIimport and MPIsize > 1:
+            MPI.COMM_WORLD.Barrier()  # wait for everybody to synchronize here
+            self.param = MPI.COMM_WORLD.bcast(self.param, root=0)
+            self.rt_tables = MPI.COMM_WORLD.bcast(self.rt_tables, root=0)
+            if self.param.get('AI_acceleration') or self.param['physics_model'] == 'emulator':
+                weights = MPI.COMM_WORLD.bcast(self.network_weights, root=0)
+                if not is_root:
+                    self.network_weights = weights
+                del weights
+            MPI.COMM_WORLD.Barrier()  # wait for everybody to synchronize here
+
+        return parameters, n_params, ppf
+
+    def _merge_posterior_files(self, mds_orig, size):
+        """Merge the per-worker posterior sample files written by ``calc_spectra``."""
+        for idx in range(mds_orig):
+            folder = self.param['out_dir'] + f'loglikelihood_per_datapoint_sol{idx}/'
+            rank_0 = np.loadtxt(folder + 'loglike_0.dat', ndmin=2)
+            rank_0_spec = np.loadtxt(folder + 'samples_0.dat', ndmin=2)
+            rank_0_par = np.loadtxt(folder + 'samples_par_0.dat', ndmin=2)
+            if self.param['fit_T'] and self.param['PT_profile_type'] == 'parametric':
+                rank_0_temp = np.loadtxt(folder + 'temp_samples_0.dat', ndmin=2)
+            for i in range(1, size):
+                rank_n = np.loadtxt(folder + f'loglike_{i}.dat', ndmin=2)
+                rank_n_spec = np.loadtxt(folder + f'samples_{i}.dat', ndmin=2)
+                rank_n_par = np.loadtxt(folder + f'samples_par_{i}.dat', ndmin=2)
+                if not np.array_equal(rank_0_spec[:, 0], rank_n_spec[:, 0]):
+                    raise ValueError('Posterior wavelength grids differ between MPI ranks.')
+                rank_0 = np.concatenate((rank_0, rank_n), axis=0)
+                rank_0_spec = np.concatenate((rank_0_spec, rank_n_spec[:, 1:]), axis=1)
+                rank_0_par = np.concatenate((rank_0_par, rank_n_par), axis=0)
+                if self.param['fit_T'] and self.param['PT_profile_type'] == 'parametric':
+                    rank_n_temp = np.loadtxt(folder + f'temp_samples_{i}.dat', ndmin=2)
+                    rank_0_temp = np.concatenate((rank_0_temp, rank_n_temp[:, 1:]), axis=1)
+            np.savetxt(self.param['out_dir'] + f'loglike_per_datapoint_sol{idx}.dat', rank_0)
+            np.savetxt(self.param['out_dir'] + f'random_samples_sol{idx}.dat', rank_0_spec)
+            np.savetxt(self.param['out_dir'] + f'parameters_samples_sol{idx}.dat', rank_0_par)
+            if self.param['fit_T'] and self.param['PT_profile_type'] == 'parametric':
+                np.savetxt(self.param['out_dir'] + f'random_temp_samples_sol{idx}.dat', rank_0_temp)
+                del rank_0_temp
+            shutil.rmtree(folder)
+
+            self.param['spec_sample'] = rank_0_spec + 0.0
+            del rank_0, rank_0_spec, rank_0_par
+
+    def postprocess(self, prefix, parameters, n_params, results, s, mds_orig, mds,
+                    chains=None, spectra=None):
+        """Posterior products, plots, and summary statistics shared by all samplers.
+
+        ``results`` exposes ``get_data()``/``get_stats()`` (MultiNest's Analyzer
+        interface) and ``s`` holds the (possibly filtered) statistics to plot.
+        ``chains`` lists the chain files that the posterior products derive from.
+        ``spectra(prefix, mds_orig)`` computes the per-worker posterior spectra
+        and returns the number of workers; it defaults to MPI ``calc_spectra``.
+        """
+        is_root = self._is_root()
+        if is_root:
+            with open(prefix + 'params.json', 'w') as params_file:
+                json.dump(parameters, params_file)  # save parameter names
+        self.param['model_n_par'] = len(parameters)
+
+        posterior_files = ['posterior_wavelength_grid.dat']
+        for mode_idx in range(mds_orig):
+            posterior_files.extend(f'{name}_sol{mode_idx}.dat' for name in (
+                'loglike_per_datapoint', 'random_samples', 'parameters_samples',
+            ))
+            if self.param['fit_T'] and self.param['PT_profile_type'] == 'parametric':
+                posterior_files.append(f'random_temp_samples_sol{mode_idx}.dat')
+        grid_path = self.param['out_dir'] + 'posterior_wavelength_grid.dat'
+        pending_grid = grid_path + '.pending'
+        check_files = False
+        if is_root:
+            check_files = all(os.path.exists(self.param['out_dir'] + name) for name in posterior_files)
+            if check_files:
+                oldest_output = min(os.path.getmtime(self.param['out_dir'] + name) for name in posterior_files)
+                if chains is None:
+                    chains = [prefix + '.txt'] if mds_orig == 1 else [prefix + 'post_separate.dat']
+                check_files = all(os.path.getmtime(path) <= oldest_output for path in chains)
+        check_files = self._bcast(check_files)
+
+        if self.param['calc_likelihood_data'] and not check_files:
+            # Publish the grid only after every mode/rank has been merged.
+            if is_root and os.path.exists(grid_path):
+                os.remove(grid_path)
+            if spectra is None:
+                self.calc_spectra(prefix, mds_orig)
+                workers = MPIsize
+            else:
+                workers = spectra(prefix, mds_orig)
+
+            self._barrier()  # wait for everybody to synchronize here
+
+            if is_root:
+                self._merge_posterior_files(mds_orig, workers)
+                os.replace(pending_grid, grid_path)
+        elif self.param['calc_likelihood_data'] and check_files:
+            if is_root:
+                print('\nPosterior sample files and wavelength grid already exist. Skipping likelihood per data point calculation.')
+
+        if is_root:
+            for obs, observation in enumerate(self._observations()):
+                columns = ['wl', 'Fplanet', 'error_p']
+                if self.param['spectrum']['bins']:
+                    columns = ['wl_low', 'wl_high'] + columns
+                suffix = '' if self.param['obs_numb'] is None else str(obs)
+                np.savetxt(self.param['out_dir'] + f'data_spectrum{suffix}.dat',
+                           np.column_stack([observation[key] for key in columns]))
+
+            ### PRODUCE PLOTS FROM HERE ###
+            cube = np.ones((n_params, mds))
+            for i in range(0, mds):
+                if self.param['plot_models'] or self.param['plot_elpd_stats']:
+                    cube[:, i] = list(s['modes'][i]['maximum a posterior'])
+                if self.param['plot_models']:
+                    print(f"\nPlotting solution {i + 1} of {mds} with log-evidence: {s['modes'][i]['local log-evidence']:.2f}\n")
+
+                    plot_nest_spec(self, cube[:, i], solutions=i)
+                    plot_chemistry(self.param, solutions=i)
+                    if self.param['rocky']:
+                        plot_mass_radius(self, cube[:, i], solutions=i, sigma=s['modes'][i]['sigma'])
+                    if self.param['surface_albedo_parameters'] > 1:
+                        plot_surface_albedo(self.param, solutions=i, sigma=s['modes'][i]['sigma'])
+
+                    if os.path.exists(self.param['out_dir'] + f'random_temp_samples_sol{i}.dat') and self.param['fit_T'] and self.param['PT_profile_type'] == 'parametric':
+                        plot_PT_profile(self, cube[:, i], solutions=i)
+                        plot_atmosphere(self, cube[:, i], solutions=i)
+                    elif self.param['fit_T'] and self.param['PT_profile_type'] == 'parametric':
+                        print('\nTo plot P-T profiles, the calculation of the temperatures samples must be enabled (calc_likelihood_data = True).')
+
+                    plot_contribution(self, cube[:, i], solutions=i)
+
+                if self.param['plot_elpd_stats']:
+                    if os.path.exists(self.param['out_dir'] + f'loglike_per_datapoint_sol{i}.dat') and os.path.exists(self.param['out_dir'] + f'parameters_samples_sol{i}.dat'):
+                        elpd_loo_stats(self, parameters, solutions=i, cube=cube[:, i])
+                    else:
+                        print('\nTo plot elpd statistics, the calculation of the likelihood per data point must be enabled (calc_likelihood_data = True).')
+
+            if self.param['plot_posterior']:
+                # Delegate posterior plotting to centralized plotting module
+                plot_posteriors(self, prefix, results, parameters, mds_orig)
+
+            summary_stats = results.get_stats()
+            if not summary_stats['modes']:
+                summary_stats['modes'] = [{
+                    'local log-evidence': summary_stats.get('global evidence', np.nan),
+                    'local log-evidence error': summary_stats.get('global evidence error', np.nan),
+                }]
+            write_stats_summary_files(self.param, prefix, summary_stats, len(parameters))
+
+        # Keep MPI available for subsequent retrievals in this Python process.
+        # mpi4py finalizes it at process exit when it owns initialization.

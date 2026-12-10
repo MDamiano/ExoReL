@@ -26,8 +26,12 @@ class RETRIEVAL:
             self.param = take_star_spectrum(self.param)
 
         if self.param['optimizer'] == 'multinest':
-            from ExoReL.__multinest import MULTINEST # type: ignore
+            from ExoReL.samplers.multinest import MULTINEST # type: ignore
             bayes = MULTINEST(self.param)
+            bayes.run_retrieval()
+        elif self.param['optimizer'] == 'nautilus':
+            from ExoReL.samplers.nautilus import NAUTILUS # type: ignore
+            bayes = NAUTILUS(self.param)
             bayes.run_retrieval()
         else:
             pass
