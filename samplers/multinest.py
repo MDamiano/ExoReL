@@ -1,5 +1,5 @@
 from ..__sampler import *
-from ..__sampler import BAYESIAN_SAMPLER, MPI, MPIimport, MPIrank, MPIsize
+from ..__sampler import BAYESIAN_SAMPLER, MPIrank
 
 # checking for multinest library
 try:
@@ -62,6 +62,7 @@ class MULTINEST(BAYESIAN_SAMPLER):
             else:
                 mds = mds_orig
 
+            self.remove_stale_solutions(prefix, mds_orig if self.param['multimodal'] else 1)
             if self.param['multimodal'] and mds_orig > 1:
                 self.store_nest_solutions(prefix)
 

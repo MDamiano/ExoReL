@@ -2567,6 +2567,11 @@ def write_stats_summary_files(param, prefix, multinest_stats, n_fitted_parameter
         if single_mode_lnl_hat is not None:
             mode_lnl_hat = [single_mode_lnl_hat]
 
+    def _mode_chain(mode_idx):
+        # A single solution is described by the global chain; per-mode chains
+        # exist only for multimodal results and may be left over from earlier runs.
+        return prefix + (f'solution{mode_idx}.txt' if len(modes) > 1 else '.txt')
+
     summary_data = {'solutions': {}}
     txt_lines = []
 
@@ -2577,9 +2582,7 @@ def write_stats_summary_files(param, prefix, multinest_stats, n_fitted_parameter
         if mode_idx < len(mode_lnl_hat):
             lnl_hat = mode_lnl_hat[mode_idx]
         if lnl_hat is None:
-            lnl_hat = maximum_log_likelihood_from_chain_file(
-                prefix + f'solution{mode_idx}.txt'
-            )
+            lnl_hat = maximum_log_likelihood_from_chain_file(_mode_chain(mode_idx))
         if lnl_hat is None:
             lnl_hat = mode.get('maximum log-likelihood')
         if lnl_hat is not None:
@@ -2597,20 +2600,11 @@ def write_stats_summary_files(param, prefix, multinest_stats, n_fitted_parameter
         if waic_value is None:
             waic_value = np.nan
 
-        bpics_value = bpics_from_chain_file(
-            prefix + f'solution{mode_idx}.txt',
-            n_fit,
-        )
-        if bpics_value is None and len(modes) == 1:
-            bpics_value = bpics_from_chain_file(prefix + '.txt', n_fit)
+        bpics_value = bpics_from_chain_file(_mode_chain(mode_idx), n_fit)
         if bpics_value is None:
             bpics_value = np.nan
 
-        dic_value = dic_from_chain_file(
-            prefix + f'solution{mode_idx}.txt'
-        )
-        if dic_value is None and len(modes) == 1:
-            dic_value = dic_from_chain_file(prefix + '.txt')
+        dic_value = dic_from_chain_file(_mode_chain(mode_idx))
         if dic_value is None:
             dic_value = np.nan
 

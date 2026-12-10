@@ -620,6 +620,23 @@ class BAYESIAN_SAMPLER:
         return s, len(s['modes'])
 
 
+    @staticmethod
+    def remove_stale_solutions(prefix, n_modes):
+        """Delete ``solution{i}.txt`` chains not written by a run with ``n_modes`` modes.
+
+        Per-mode chains exist only when there are several modes, so a single-mode
+        run removes them all and a multimodal run removes indices >= ``n_modes``.
+        Readers that prefer the per-mode chain would otherwise report an earlier
+        run's statistics. Sampler outputs such as ``post_separate.dat`` are kept.
+        """
+        directory = os.path.dirname(prefix) or '.'
+        stem = os.path.basename(prefix) + 'solution'
+        for name in os.listdir(directory):
+            index = name[len(stem):-len('.txt')]
+            if (name.startswith(stem) and name.endswith('.txt') and index.isdigit()
+                    and (n_modes == 1 or int(index) >= n_modes)):
+                os.remove(os.path.join(directory, name))
+
     def store_nest_solutions(self, prefix):
         """Split ``post_separate.dat`` into one ``solution{i}.txt`` chain per mode."""
         modes = []
@@ -821,7 +838,7 @@ class BAYESIAN_SAMPLER:
             cube = np.ones((n_params, mds))
             for i in range(0, mds):
                 if self.param['plot_models'] or self.param['plot_elpd_stats']:
-                    cube[:, i] = list(s['modes'][i]['maximum a posterior'])
+                    cube[:, i] = list(s['modes'][i]['maximum'])  # Maximum-likelihood sample.
                 if self.param['plot_models']:
                     print(f"\nPlotting solution {i + 1} of {mds} with log-evidence: {s['modes'][i]['local log-evidence']:.2f}\n")
 

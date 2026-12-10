@@ -1,3 +1,4 @@
+import io
 import multiprocessing
 import os
 import warnings
@@ -20,14 +21,15 @@ def _unit_cube(x):
     return x
 
 
-def separate_modes(unit, weights, max_modes, n_draws=4000, overlap=0.05, seed=42):
+def separate_modes(unit, weights, max_modes, n_draws=4000, overlap=0.05, seed=42, patience=5):
     """Label weighted unit-cube samples by posterior mode.
 
     A Gaussian mixture is fitted to equal-weight draws, with its size chosen by
     BIC. Components whose samples cannot be told apart (more than ``overlap`` of
-    the smaller one's responsibility is shared) are merged, so a curved or
-    skewed mode described by several Gaussians stays a single mode. Labels are
-    sorted by decreasing posterior mass.
+    the smaller one's posterior-weighted responsibility is shared) are merged,
+    so a curved or skewed mode described by several Gaussians stays a single
+    mode. The search stops ``patience`` sizes past the best BIC, since BIC can
+    plateau before falling again. Labels are sorted by decreasing posterior mass.
     """
     from sklearn.mixture import GaussianMixture  # Installed with nautilus-sampler.
 
@@ -48,20 +50,40 @@ def separate_modes(unit, weights, max_modes, n_draws=4000, overlap=0.05, seed=42
             bic = gmm.bic(z)
             if best is None or bic < best[0]:
                 best = (bic, gmm)
-            elif k > best[1].n_components + 1:
+            elif k > best[1].n_components + patience:
                 break
     if best is None or best[1].n_components == 1:
         return np.zeros(len(unit), dtype=int)
 
     gmm = best[1]
-    resp = gmm.predict_proba(z)
-    mass = resp.sum(axis=0)
-    shared = np.minimum(resp[:, :, None], resp[:, None, :]).sum(axis=0)
+    # Judge overlap with every sample's posterior weight. The unique draws
+    # under-represent heavily weighted points, so counting each one once can
+    # open a spurious gap where the density actually peaks.
+    resp = gmm.predict_proba((unit - center) / scale)
+    mass = p @ resp
+    shared = np.minimum(resp[:, :, None], resp[:, None, :]).T @ p
     linked = shared > overlap * np.maximum(np.minimum(mass[:, None], mass[None, :]), 1e-300)
     _, group = connected_components(linked, directed=False)
-    labels = group[gmm.predict((unit - center) / scale)]
+    labels = group[resp.argmax(axis=1)]
     order = np.argsort(-np.bincount(labels, weights=p, minlength=group.max() + 1))
     return np.argsort(order)[labels]
+
+
+def write_if_changed(path, write):
+    """Write ``path`` with ``write(file)``, leaving it untouched if the content is unchanged.
+
+    Resuming a finished checkpoint reproduces the same posterior; keeping the
+    file's modification time lets the cached posterior spectra be reused.
+    """
+    buffer = io.StringIO()
+    write(buffer)
+    content = buffer.getvalue()
+    if os.path.isfile(path):
+        with open(path) as existing:
+            if existing.read() == content:
+                return
+    with open(path, 'w') as output:
+        output.write(content)
 
 
 def check_checkpoint(filepath, n_dim, n_live):
@@ -110,11 +132,11 @@ class NAUTILUS(BAYESIAN_SAMPLER):
         if MPIsize > 1:
             raise RuntimeError("Nautilus parallelizes with multiprocessing: run without mpirun "
                                "and set 'n_cpus' instead.")
-        parameters, n_params, self._ppf = self._prepare_run()
         prefix = self.param['out_dir'] + self.param['name_p'] + '_'
-
         checkpoint = prefix + 'checkpoint.hdf5' if self.param['nautilus_resume'] else None
-        check_checkpoint(checkpoint, n_params, self.param['nlive_p'])
+        # Before _prepare_run archives the new parfile next to the old checkpoint.
+        check_checkpoint(checkpoint, retrieval_par_and_npar(self.param)[1], self.param['nlive_p'])
+        parameters, n_params, self._ppf = self._prepare_run()
         sampler = Sampler(
             _unit_cube, self._nautilus_loglike, n_dim=n_params, n_live=self.param['nlive_p'],
             pool=self.param['n_cpus'], resume=True, filepath=checkpoint,
@@ -139,7 +161,7 @@ class NAUTILUS(BAYESIAN_SAMPLER):
         weights /= weights.sum()
         samples = np.array([self._physical(point) for point in points])
         chain = np.column_stack((weights, -2.0 * log_l, samples))
-        np.savetxt(prefix + '.txt', chain)
+        write_if_changed(prefix + '.txt', lambda f: np.savetxt(f, chain))
 
         labels = np.zeros(len(chain), dtype=int)
         if self.param['multimodal']:
@@ -161,19 +183,26 @@ class NAUTILUS(BAYESIAN_SAMPLER):
                 'local log-evidence error': 1.0 / np.sqrt(n_eff) if n_eff > 0 else np.nan,
                 'mean': list(mean),
                 'sigma': list(np.sqrt(w @ (samples[member] - mean) ** 2 / w.sum())),
-                'maximum a posterior': list(samples[member][np.argmax(log_l[member])]),
+                'maximum': list(samples[member][np.argmax(log_l[member])]),  # Maximum likelihood.
             })
         log_z_err = 1.0 / np.sqrt(sampler.n_eff) if sampler.n_eff > 0 else np.nan
         stats = {'global evidence': sampler.log_z, 'global evidence error': log_z_err, 'modes': modes}
         print(f'Nautilus: log Z = {sampler.log_z:.2f} +- {log_z_err:.2f}, effective samples = {sampler.n_eff:.0f}, '
               f'likelihood calls = {sampler.n_like}, modes = {mds_orig}')
 
+        # The posterior spectra derive from the chain and its mode assignment;
+        # an unchanged file keeps its timestamp, so cached spectra stay valid.
+        write_if_changed(prefix + 'mode_labels.dat', lambda f: np.savetxt(f, labels, fmt='%d'))
+        self.remove_stale_solutions(prefix, mds_orig)
+        if mds_orig == 1 and os.path.exists(prefix + 'post_separate.dat'):
+            os.remove(prefix + 'post_separate.dat')  # Left by an earlier multimodal run.
         if mds_orig > 1:
             # MultiNest's per-mode layout: modes separated by two blank lines.
-            with open(prefix + 'post_separate.dat', 'w') as separate:
+            def write_modes(separate):
                 for index in range(mds_orig):
                     separate.write('\n\n')
                     np.savetxt(separate, chain[labels == index])
+            write_if_changed(prefix + 'post_separate.dat', write_modes)
             self.store_nest_solutions(prefix)
 
         s, mds = stats, mds_orig
@@ -184,4 +213,5 @@ class NAUTILUS(BAYESIAN_SAMPLER):
             get_stats=lambda: copy.deepcopy(stats),
         )
         self.postprocess(prefix, parameters, n_params, results, s, mds_orig, mds,
-                         chains=[prefix + '.txt'], spectra=self._parallel_spectra)
+                         chains=[prefix + '.txt', prefix + 'mode_labels.dat'],
+                         spectra=self._parallel_spectra)
