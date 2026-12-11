@@ -317,6 +317,10 @@ def _smooth_plot_spectrum(prepared, native_wl, native_albedo):
     else:
         bins = reso_range(prepared['min_wl'], prepared['max_wl'], res=500, bins=True)
         bins[-1, 1] = prepared['max_wl']
+        # Clipping at max_wl can leave the last bin narrower than one native step.
+        native = np.asarray(native_wl, dtype=float)
+        if len(bins) > 1 and not np.any((native > bins[-1, 0]) & (native < bins[-1, 1])):
+            bins = bins[:-1]
     smooth.update(obs_numb=None, wl_native=False, spectrum={
         'wl': bins.mean(axis=1), 'wl_low': bins[:, 0], 'wl_high': bins[:, 1], 'bins': True,
     })

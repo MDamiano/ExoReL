@@ -1638,6 +1638,55 @@ def _interpolate_svo_stellar_spectra(models, SourceSpectrum, Empirical1D, u):
     return interpolated_spectrum, source_models
 
 
+def check_bins_cover_native_grid(native_wl, wl_bins, n_obs=None):
+    """Raise if an observation bin contains no native model wavelength.
+
+    ``custom_spectral_binning`` averages the native samples strictly inside each
+    bin, so an empty bin would make every model, and thus the likelihood, NaN.
+    """
+    native_wl = np.asarray(native_wl, dtype=float)
+    first = np.searchsorted(native_wl, wl_bins[:, 0], side='right')
+    stop = np.searchsorted(native_wl, wl_bins[:, 1])
+    empty = np.flatnonzero(first >= stop)
+    if empty.size == 0:
+        return
+    index = int(empty[0])
+    low, high = wl_bins[index]
+    below = native_wl[first[index] - 1] if first[index] > 0 else None
+    above = native_wl[stop[index]] if stop[index] < len(native_wl) else None
+    nearest = ', '.join(f'{value:.6f}' for value in (below, above) if value is not None)
+    source = '' if n_obs is None else f'Observation {n_obs}, '
+    raise ValueError(
+        f'{source}bin {index} ({low:.6f}-{high:.6f} micron) contains no native model wavelength '
+        f'(nearest native samples: {nearest} micron); {empty.size} bin(s) affected. '
+        'Widen or merge these bins.'
+    )
+
+
+def check_grid_within_native_range(native_wl, wl, n_obs=None):
+    """Raise if an unbinned observation grid extends beyond the native model grid.
+
+    SpectRes infers bin edges halfway between wavelengths, and with
+    ``fill=False`` it sets every bin not fully covered by the native grid to 0.
+    That model is finite, so the fit would silently use zeros there.
+    """
+    native_edges = _spectres_bin_edges(native_wl)
+    edges = _spectres_bin_edges(wl)
+    outside = []
+    if edges[0] < native_edges[0]:
+        outside.append(f'{edges[0]:.6f}-{native_edges[0]:.6f}')
+    if edges[-1] > native_edges[-1]:
+        outside.append(f'{native_edges[-1]:.6f}-{edges[-1]:.6f}')
+    if outside:
+        source = '' if n_obs is None else f'Observation {n_obs}: '
+        raise ValueError(
+            f'{source}the observed wavelengths need model coverage over '
+            f'{edges[0]:.6f}-{edges[-1]:.6f} micron (bin edges halfway between points), but the '
+            f'native model grid spans {native_edges[0]:.6f}-{native_edges[-1]:.6f} micron. '
+            f"Uncovered: {' and '.join(outside)} micron. Trim the observation or extend the model grid."
+        )
+
+
 def model_finalizzation(param, alb_wl, alb, planet_albedo=False, fp_over_fs=False, n_obs=None):
     if not param['wl_native']:
         if param['obs_numb'] is not None:
@@ -1648,18 +1697,10 @@ def model_finalizzation(param, alb_wl, alb, planet_albedo=False, fp_over_fs=Fals
 
         if param['spectrum']['bins']:
             wl_bins = np.column_stack((observation['wl_low'], observation['wl_high']))
-            if param.get('physics_model') == 'emulator':
-                first = np.searchsorted(alb_wl, wl_bins[:, 0], side='right')
-                stop = np.searchsorted(alb_wl, wl_bins[:, 1])
-                if np.any(first >= stop):
-                    raise ValueError("An observation bin contains no native emulator wavelength samples.")
+            check_bins_cover_native_grid(alb_wl, wl_bins, n_obs=n_obs)
             albedo = custom_spectral_binning(wl_bins, alb_wl, alb, bins=True)
         else:
-            if param.get('physics_model') == 'emulator':
-                native_edges = _spectres_bin_edges(alb_wl)
-                edges = _spectres_bin_edges(wl)
-                if edges[0] < native_edges[0] or edges[-1] > native_edges[-1]:
-                    raise ValueError("The observation grid exceeds the native emulator wavelength range.")
+            check_grid_within_native_range(alb_wl, wl, n_obs=n_obs)
             albedo = spectres(wl, alb_wl, alb, fill=False)
 
         wl_i = find_nearest(wl, param['min_wl'] - 0.05)

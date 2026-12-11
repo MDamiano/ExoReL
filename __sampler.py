@@ -288,7 +288,18 @@ class BAYESIAN_SAMPLER:
             for index, value in enumerate(unit_cube):
                 cube[index] = value
             return -1e101
-        return self._loglike(cube, ndim, nparams)
+        loglike = self._loglike(cube, ndim, nparams)
+        if not np.isfinite(loglike):
+            # A NaN or infinite model must not reach the sampler: reject the
+            # sample, and warn once per process so a systematic failure shows.
+            if not getattr(self, '_warned_nonfinite_loglike', False):
+                self._warned_nonfinite_loglike = True
+                values = ', '.join(f'{cube[index]:.6g}' for index in range(ndim))
+                print(f'Warning: non-finite log-likelihood ({loglike}) rejected at parameters '
+                      f'[{values}]. Further occurrences in this process are rejected silently.',
+                      file=sys.stderr, flush=True)
+            return -1e101
+        return loglike
 
     def _transform_prior(self, cube, clr_ppf=None):
         par = 0
