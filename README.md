@@ -83,6 +83,13 @@ For reflected-light spectra, select the forward calculation with `physics_model`
 | `radiative_transfer` | `true` | Radiative transfer for the cloudy column and H115 for eligible clear columns |
 | `emulator` | Either | H115 predicts clear albedo and C237 applies water-cloud coverage to give disk-averaged albedo |
 
+ExoReL downloads the optional emulator networks (about 820 MB) on the first run with
+`"physics_model": "emulator"` or `"AI_acceleration": true`. For a cluster with offline compute
+nodes, run `python -c "import ExoReL; ExoReL.setup_emulator_networks()"` once on a connected
+login node using the same shared installation. Alternatively, copy the complete
+`ExoReL/forward_mod/networks/` directory, including `__network_version__`, from a matching
+installation before launching MPI.
+
 Emulator mode loads `NN_clear_10k.npz` and `NN_cloudy_10k.npz` at startup and skips radiative-transfer tables.
 It supports rocky, isothermal N₂-fill atmospheres with a gray surface and optional mixed water clouds.
 For emulator parfiles, `wtr_cld_type` defaults to `mixed`. The native grid has 2,304 wavelengths from
@@ -111,6 +118,11 @@ You can run a retrieval by typing in a python instance or script.py file the fol
 
 For `"optimizer": "multinest"`, install the MultiNest libraries and `pymultinest` (v2.11).
 
+MultiNest saves `<name>_multinest_settings.json` alongside its native checkpoint.
+Resume checks the parameters, priors, observations, model settings, live points and mode
+settings before copying the input file. For an incompatible or legacy checkpoint, use a
+new `output_directory` to preserve the old run, or set `"multinest_resume": false` to start fresh.
+
 `pymultinest` is MPI compatible, therefore, you can run ExoReL to perform the sampling of the retrieval in parallel (you will need to install `mpi4py`):
 
 `mpirun -np 10 python exorel_retrieval.py`
@@ -119,19 +131,25 @@ Alternatively, set `"optimizer": "nautilus"` to sample with [Nautilus](https://g
 (`pip install nautilus-sampler h5py`). Guard the retrieval call with `if __name__ == "__main__":`.
 
 * **Local multiprocessing** — Run `python exorel_retrieval.py` and set `n_cpus` to the number of
-  local processes for sampling and posterior spectra. The default is 1.
+  local processes for sampling and posterior spectra. The default is 12.
 * **MPI across nodes** — Use `mpi4py` built for the cluster's MPI installation and launch
   `mpirun -np 512 python -u -m mpi4py exorel_retrieval.py`. All ranks must call the retrieval
   and share the output directory. With multiple ranks, ExoReL uses the MPI communicator size
   and ignores `n_cpus`. Only rank zero runs Nautilus and writes the checkpoint and chains.
   All ranks, including rank zero, evaluate likelihoods and split the posterior spectra.
-  The [Slurm example](examples/nautilus_mpi.sbatch) requests 64 ranks per node on 8 nodes.
   Set up ExoReL's data files before launching the job so the ranks can reuse the same installation.
 
 `nlive_p` sets the number of live points. `nautilus_f_live`, `nautilus_n_eff`, and `nautilus_resume` control the
-stopping criteria and checkpointing. Resuming stops with an error if the checkpoint was written with a
-different number of fitted parameters or `nlive_p`. Other changes (priors, data, model) are not detected,
-so delete `<name>_checkpoint.hdf5` or use a new output directory after changing the setup. The reported log-evidence uncertainty is Nautilus's statistical estimate, 1/√N_eff; check for
+stopping criteria and checkpointing. Nautilus verifies the fitted parameters, prior settings, observation data,
+model settings and `nlive_p` before resuming. Worker counts, `nautilus_n_eff` and plotting options
+can change. While exploration is in progress, you can also change `nautilus_f_live`.
+After exploration ends, resume requires the recorded live fraction to be at or below
+the requested threshold. A stricter target that was not reached, or a completed checkpoint
+without a recorded fraction, requires a fresh run. Use a new
+`output_directory` to preserve previous results. Setting `nautilus_resume=false` disables checkpoint
+reading and writing.
+
+The reported log-evidence uncertainty is Nautilus's statistical estimate, 1/√N_eff; check for
 systematic errors by re-running with a different `nlive_p`. With `multimodal` enabled, separate posterior modes are
 identified after sampling and reported as individual solutions, with local evidences, as for MultiNest.
 
@@ -209,6 +227,11 @@ This is a temperature-threshold prescription, not a full cloud phase-equilibrium
 model.
 
 ## Plotting the results
+Both samplers calculate χ² from the current maximum log likelihood and observation errors.
+WAIC, ELPD and posterior spectrum bands require samples that match the current chain and
+retrieval settings. Set `"calc_likelihood_data": true` to regenerate missing or older
+unverified samples. Otherwise WAIC is `null` when matching samples are unavailable.
+
 The plotting of the retrieval results can be automatic when chosen in the input parameter file and will produce the following graphs:
 * Chemistry of the atmosphere versus the atmospheric pressure;
 * Mean molecular mass versus the atmospheric pressure;

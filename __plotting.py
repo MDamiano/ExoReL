@@ -329,9 +329,10 @@ def _smooth_plot_spectrum(prepared, native_wl, native_albedo):
                                planet_albedo=prepared['albedo_calc'], fp_over_fs=prepared['fp_over_fs'])
 
 
-def _plot_grouped_spectra(mnest, cube, solutions):
+def _plot_grouped_spectra(mnest, cube, solutions, use_samples):
     observations = mnest._observations()
-    posterior, parameters = _observation_posterior_samples(mnest, observations, solutions)
+    posterior, parameters = (_observation_posterior_samples(mnest, observations, solutions)
+                             if use_samples else (None, None))
     groups = _phase_groups(mnest, cube)
     result = _spectrum_diagnostic_axes(len(groups), dpi=130)
     fig, axes, residual_axes, qq_axes, density_axes, standardized_axes = result
@@ -407,7 +408,7 @@ def _plot_grouped_spectra(mnest, cube, solutions):
     return result
 
 
-def plot_nest_spec(mnest, cube, solutions=0):
+def plot_nest_spec(mnest, cube, solutions=0, *, use_samples=True):
     """Plot retrieved spectra, confidence bands, residuals, densities and normal Q-Q plots.
 
     Parameters
@@ -415,6 +416,7 @@ def plot_nest_spec(mnest, cube, solutions=0):
       `cube_to_param`).
     - cube: parameter cube (array-like)
     - solutions: Optional solution index for filenames
+    - use_samples: Allow uncertainty bands from the saved posterior spectra.
 
     Notes
     - Preserves all original behaviors/outputs while improving visuals and avoiding
@@ -495,7 +497,7 @@ def plot_nest_spec(mnest, cube, solutions=0):
 
         # Optional credible intervals from random samples
         rs_path = mnest.param['out_dir'] + f'random_samples_sol{solutions}.dat'
-        if os.path.isfile(rs_path):
+        if use_samples and os.path.isfile(rs_path):
             fl = np.loadtxt(rs_path, ndmin=2)
             if fl.shape[1] < 2:
                 raise ValueError(
@@ -597,7 +599,7 @@ def plot_nest_spec(mnest, cube, solutions=0):
     # Numbered observations share a panel when their maximum-likelihood phase angles match.
     else:
         fig, axs, residual_axes, qq_axes, density_axes, standardized_axes = _plot_grouped_spectra(
-            mnest, cube, solutions,
+            mnest, cube, solutions, use_samples,
         )
 
     # Leave atmospheric profiles prepared for the chemistry and P-T plots that
@@ -2817,7 +2819,7 @@ def plot_posteriors(mnest, prefix, results, parameters, mds_orig):
         logvol = log(weights) + 0.5 * loglike + Z
         logvol = logvol - logvol.max()
 
-        print("Solution global log-evidence: " + str(s['modes'][0]['local log-evidence']))
+        print("Solution global log-evidence: " + str(Z))
 
         # Trace
         _traceplot(samples, weights, labels, prefix + 'Nest_trace.png')

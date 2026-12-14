@@ -219,8 +219,9 @@ def _download_drive_zip(file_id: str, name: str, destination: str) -> None:
     shutil.rmtree(os.path.join(destination, "__MACOSX"), ignore_errors=True)
 
 
-def _ensure_networks(forward_mod_path: str) -> None:
-    """Download or replace ``forward_mod/networks`` when its version is outdated."""
+def setup_emulator_networks() -> None:
+    """Install the optional networks on first use or before an offline job."""
+    forward_mod_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "forward_mod")
     networks_path = os.path.join(forward_mod_path, "networks")
     if _version_matches(os.path.join(networks_path, "__network_version__"), __network_version__):
         return
@@ -244,7 +245,10 @@ def _ensure_networks(forward_mod_path: str) -> None:
         os.replace(staged, networks_path)
     except Exception as e:  # pragma: no cover - network dependent
         raise RuntimeError(
-            f"Failed to download the emulator networks from Google Drive: {e}"
+            "Failed to download the emulator networks from Google Drive. "
+            "Run ExoReL.setup_emulator_networks() on a connected host or copy "
+            f"the complete networks directory (version {__network_version__}) "
+            f"to {networks_path}. Details: {e}"
         ) from e
     finally:
         shutil.rmtree(staging_root, ignore_errors=True)
@@ -315,7 +319,6 @@ def _ensure_required_data():
         print("Success: ExoReL forward-model data are ready!")
 
     _ensure_stsynphot_data(pkg_dir)
-    _ensure_networks(forward_mod_path)
 
 
 _ensure_required_data()

@@ -2,7 +2,7 @@ from .__basics import *
 from .__utils import *
 from .__forward import *
 from .utils.warnings_and_errors import InvalidVMRCompositionError
-from .utils.prior import Mp_Rp_prior, conditional_join_temperature, conditional_water_prior
+from .utils.prior import Mp_Rp_prior, THERMAL_PARAMETERS, conditional_join_temperature, conditional_water_prior
 from .utils.thermodynamics import InvalidAtmosphereError, vapor_pressure_limit, coupled_temperature_profile
 from . import __version__
 
@@ -385,6 +385,22 @@ def save_dataset_json(path, record):
             os.remove(tmp_path)
 
 
+def validate_dataset_settings(param, append=False):
+    """Check recorded settings before resuming or appending to an existing design."""
+    path = os.path.join(param['out_dir'], 'dataset_meta.json')
+    if os.path.isfile(path):
+        with open(path) as stream:
+            saved = json.load(stream).get('resume_settings', {})
+        if append:
+            # A new batch may change noise settings, but must share the same atmosphere model.
+            keys = ('PT_profile_type', 'gas_par_space', 'gas_fill', 'P0', 'rocky',
+                    'molar_heat_capacities', 'H2_He_ratio', *THERMAL_PARAMETERS)
+            saved = {key: saved[key] for key in keys if key in saved}
+        for key, value in saved.items():
+            if param.get(key) != value:
+                raise ValueError(f"Keep '{key}' unchanged when resuming or appending to a dataset.")
+
+
 def load_dataset_resume_design(param):
     """Restore sampled coordinates by column name, without drawing a new design."""
     out_dir = param['out_dir']
@@ -409,13 +425,7 @@ def load_dataset_resume_design(param):
     if not np.array_equal(data[:, 0], np.arange(len(data))):
         raise ValueError('Resume CSV indexes must be consecutive integers starting at zero.')
 
-    meta_path = os.path.join(out_dir, 'dataset_meta.json')
-    if os.path.isfile(meta_path):
-        with open(meta_path) as stream:
-            meta = json.load(stream)
-        for key, value in meta.get('resume_settings', {}).items():
-            if param.get(key) != value:
-                raise ValueError(f"Keep '{key}' unchanged when resuming a dataset.")
+    validate_dataset_settings(param)
 
     # Compacted rows are already complete. Memory mapping only reads array headers.
     packed_rows = 0
@@ -961,6 +971,7 @@ class GEN_DATASET:
                     )
                     if header_cols != expected_cols:
                         raise ValueError('Existing dataset.csv header does not match expected columns: ' + ','.join(header_cols))
+                    validate_dataset_settings(self.param, append=True)
 
                     # Determine max index to continue numbering
                     try:
@@ -1079,10 +1090,12 @@ class GEN_DATASET:
             if uses_native_dataset_grid(self.param):
                 resume_keys += ('wave_file', 'wave_range', 'physics_model_code_language', 'opac_data')
             if self.param['PT_profile_type'] == 'parametric':
-                resume_keys += tuple(
-                    key for key in ('T_surface', 'T_join', 'tau_join', 'gamma', 'eta')
-                    if key not in csv_param_columns
-                )
+                resume_keys += ('molar_heat_capacities', 'H2_He_ratio')
+                if not self.param.get('mixed_planet_class'):
+                    resume_keys += ('rocky',)
+                if 'P0' not in csv_param_columns and self.param['gas_par_space'] != 'partial_pressure':
+                    resume_keys += ('P0',)
+                resume_keys += tuple(key for key in THERMAL_PARAMETERS if key not in csv_param_columns)
             meta = {
                 'columns': dataset_header_columns(
                     par,

@@ -832,7 +832,7 @@ def adjust_VMR(param, all_gases=True, condensed_gas='H2O'):
 def temp_profile(param):
     """
     Calculates temperature-pressure profile.
-    Can be isothermal or a water-coupled adiabat joined to a normalized Guillot radiative branch. 
+    Can be isothermal or a water-coupled adiabat joined to a normalized Guillot radiative branch.
     Paper ref DOI: 10.1051/0004-6361/200913396
     Paper ref link: https://www.aanda.org/articles/aa/pdf/2010/12/aa13396-09.pdf
 
@@ -2028,6 +2028,9 @@ def take_star_spectrum(param, plot=False):
 def pre_load_variables(param):
     """Load run data in the legacy layout for extraction by separate_forward_tables()."""
     emulator = param.get('physics_model') == 'emulator'
+    if emulator or param.get('AI_acceleration'):
+        from . import setup_emulator_networks
+        setup_emulator_networks()
     if emulator:
         from .forward_mod.AI_emulator import load_cloudy_network
         network = load_cloudy_network()
@@ -2523,7 +2526,7 @@ def retrieval_par_and_npar(param):
     return parameters, len(parameters)
 
 
-def write_stats_summary_files(param, prefix, multinest_stats, n_fitted_parameters):
+def write_stats_summary_files(param, prefix, multinest_stats, n_fitted_parameters, *, use_samples=False):
     def _summary_mode_indices(multinest_stats, filter_multi_solutions):
         modes = multinest_stats.get('modes', [])
         if len(modes) == 0:
@@ -2616,7 +2619,7 @@ def write_stats_summary_files(param, prefix, multinest_stats, n_fitted_parameter
     summary_data = {'solutions': {}}
     txt_lines = []
 
-    for mode_pos, mode_idx in enumerate(mode_indices):
+    for mode_idx in mode_indices:
         mode = modes[mode_idx]
 
         lnl_hat = None
@@ -2629,17 +2632,12 @@ def write_stats_summary_files(param, prefix, multinest_stats, n_fitted_parameter
         if lnl_hat is not None:
             lnl_hat = float(lnl_hat)
 
-        waic_value = waic_from_pointwise_log_likelihood_file(
-            param['out_dir'] + f'loglike_per_datapoint_sol{mode_idx}.dat',
-            n_expected_points=n_data_points,
-        )
-        if waic_value is None and param.get('filter_multi_solutions', False):
+        waic_value = None
+        if use_samples:
             waic_value = waic_from_pointwise_log_likelihood_file(
-                param['out_dir'] + f'loglike_per_datapoint_sol{mode_pos}.dat',
+                param['out_dir'] + f'loglike_per_datapoint_sol{mode_idx}.dat',
                 n_expected_points=n_data_points,
             )
-        if waic_value is None:
-            waic_value = np.nan
 
         bpics_value = bpics_from_chain_file(_mode_chain(mode_idx), n_fit)
         if bpics_value is None:
@@ -2649,23 +2647,10 @@ def write_stats_summary_files(param, prefix, multinest_stats, n_fitted_parameter
         if dic_value is None:
             dic_value = np.nan
 
-        chi_square_value = chi_square_from_best_fit_file(
-            param,
-            param['out_dir'] + f'Best_fit_sol{mode_idx}.dat',
-            custom_spectral_binning,
-        )
-        if chi_square_value is None and param.get('filter_multi_solutions', False):
-            # In filtered runs, best-fit files can be indexed by filtered order.
-            chi_square_value = chi_square_from_best_fit_file(
-                param,
-                param['out_dir'] + f'Best_fit_sol{mode_pos}.dat',
-                custom_spectral_binning,
-            )
-
-        if chi_square_value is None and lnl_hat is not None and np.isfinite(lnl_hat) and np.isfinite(loglike_const):
+        # Use the fitted Gaussian likelihood directly, independent of saved plots.
+        chi_square_value = np.nan
+        if lnl_hat is not None and np.isfinite(lnl_hat) and np.isfinite(loglike_const):
             chi_square_value = float(-2.0 * (lnl_hat + loglike_const))
-        if chi_square_value is None:
-            chi_square_value = np.nan
 
         aic_value = aic(lnl_hat, n_fit)
         aicc_value = aicc(lnl_hat, n_fit, n_data_points)

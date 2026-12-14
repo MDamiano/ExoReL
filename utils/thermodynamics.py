@@ -380,6 +380,8 @@ def convection_profile(P, Tsurf, qdeep, Tjoin=200., P0=1.e5, method='fast',
     def dry_y(x):
         return np.asarray([dry_y_scalar(float(value)) for value in x])
 
+    join_tol = 1.e-11  # Log temperature
+    top_tol = 1.e-14  # Log pressure
     xlcl = None
     # Only search the part of the dry trajectory inside the water phase-law
     # domain. In particular, never evaluate saturation at the hot bottom.
@@ -403,7 +405,9 @@ def convection_profile(P, Tsurf, qdeep, Tjoin=200., P0=1.e5, method='fast',
                 'is unavailable. Increase T_surface or reduce P0/water abundance.')
         if dry_saturation(yend) <= 0:
             ylcl = ystart if start_residual <= 1.e-9 else brentq(dry_saturation, yend, ystart, xtol=1.e-13)
-            xlcl = dry_x(ylcl)
+            # Condensation at the join leaves no moist interval to integrate.
+            if ylcl - ycap >= join_tol:
+                xlcl = dry_x(ylcl)
 
     def gradient(x, y, phase=None):
         T = math.exp(y)
@@ -423,7 +427,7 @@ def convection_profile(P, Tsurf, qdeep, Tjoin=200., P0=1.e5, method='fast',
     xjoin = 0. if reached else None
     if reached or xmin == 0:
         yout = np.full_like(xout, y0)
-    elif xlcl is None or xmin >= xlcl:
+    elif xlcl is None or xlcl <= xmin + top_tol:
         reached = xcap_dry >= xmin
         xjoin = xcap_dry if reached else None
         yout = dry_y(xout)
@@ -457,9 +461,9 @@ def convection_profile(P, Tsurf, qdeep, Tjoin=200., P0=1.e5, method='fast',
             d = gradient(x + h, y + h*c, phase)
             return y + h*(a + 2*b + 2*c + d)/6
         xs, ys = [float(xlcl)], [float(ylcl)]
-        while xs[-1] > xmin + 1.e-14:
+        while xs[-1] > xmin + top_tol:
             x, y = xs[-1], ys[-1]
-            if y - ycap < 1.e-11:
+            if y - ycap < join_tol:
                 reached, xjoin = True, x
                 ys[-1] = ycap
                 break

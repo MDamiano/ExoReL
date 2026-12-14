@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from scipy.sparse.csgraph import connected_components
 
 from ..__sampler import *
-from ..__sampler import BAYESIAN_SAMPLER, MPIrank, MPIsize
+from ..__sampler import BAYESIAN_SAMPLER, MPIrank, MPIsize, _checkpoint_settings, _changed_settings
 
 try:
     from nautilus import Sampler
@@ -122,13 +122,27 @@ def write_if_changed(path, write):
         output.write(content)
 
 
-def check_checkpoint(filepath, n_dim, n_live):
-    """Refuse to resume a checkpoint written with a different n_dim or n_live.
+class _CheckpointSampler(Sampler):
+    @property
+    def f_live(self):
+        # Nautilus returns None once exploration ends. Keep its final stopping check.
+        fraction = super().f_live
+        if fraction is not None:
+            self._last_f_live = fraction
+        return fraction
 
-    Nautilus stores these settings but does not compare them on resume, so it
-    would silently continue the earlier run. Changes to priors, data, or the
-    model are not stored and cannot be detected.
-    """
+    def write(self, filepath, overwrite=False):
+        # Nautilus recreates the file on every full write, including during exploration.
+        import h5py
+        super().write(filepath, overwrite=overwrite)
+        with h5py.File(filepath, 'r+') as checkpoint:
+            checkpoint.attrs['exorel_settings'] = self.exorel_settings
+            if self.explored:
+                checkpoint.attrs['exorel_f_live'] = self._last_f_live
+
+
+def check_checkpoint(filepath, n_dim, n_live, settings=None, f_live=None):
+    """Reject incompatible runs before replacing the archived parameter file."""
     if filepath is None or not os.path.isfile(filepath):
         return
     import h5py
@@ -138,17 +152,28 @@ def check_checkpoint(filepath, n_dim, n_live):
         mismatched = [f'{name}={int(stored[name])} (now {value})'
                       for name, value in (('n_dim', n_dim), ('n_live', n_live))
                       if name in stored and int(stored[name]) != value]
+        if 'exorel_settings' not in checkpoint.attrs:
+            mismatched.append('missing ExoReL settings (legacy checkpoint)')
+        elif settings is not None:
+            mismatched.extend(_changed_settings(checkpoint.attrs['exorel_settings'], settings))
+        if stored.get('explored') and f_live is not None:
+            achieved = checkpoint.attrs.get('exorel_f_live')
+            if achieved is None or not np.isfinite(achieved):
+                mismatched.append('completed exploration has no recorded nautilus_f_live')
+            elif achieved > f_live:
+                mismatched.append(f'exploration ended at f_live={achieved:.6g}, '
+                                  f'requested nautilus_f_live={f_live:.6g} requires a fresh run')
     if mismatched:
-        raise ValueError(f"The Nautilus checkpoint {filepath} was written with "
-                         f"{', '.join(mismatched)}. Delete it, use a new output_directory, "
-                         "or set nautilus_resume=false to start a new run.")
+        raise ValueError(f"Incompatible Nautilus checkpoint {filepath} ({', '.join(mismatched)}). "
+                         "Delete it only if you no longer need the checkpoint. "
+                         "Use a new output_directory to preserve the old run.")
 
 
 class NAUTILUS(BAYESIAN_SAMPLER):
     def _nautilus_loglike(self, unit):
         cube = np.array(unit, dtype=float)
         loglike = self._prior_loglike(cube, len(cube), len(cube), clr_ppf=self._ppf)
-        return -np.inf if loglike <= -1e99 else loglike  # Rejected samples get zero weight.
+        return -np.inf if loglike <= self.REJECTED_LOGLIKE else loglike
 
     def _physical(self, unit):
         cube = np.array(unit, dtype=float)
@@ -195,10 +220,13 @@ class NAUTILUS(BAYESIAN_SAMPLER):
         is_root = self._is_root()
         prefix = self.param['out_dir'] + self.param['name_p'] + '_'
         checkpoint = prefix + 'checkpoint.hdf5' if self.param['nautilus_resume'] else None
+        settings = None
         # Before _prepare_run archives the new parfile next to the old checkpoint.
         with self._mpi_stage():
-            if is_root:
-                check_checkpoint(checkpoint, retrieval_par_and_npar(self.param)[1], self.param['nlive_p'])
+            if is_root and checkpoint:
+                settings = _checkpoint_settings(self.param)
+                check_checkpoint(checkpoint, retrieval_par_and_npar(self.param)[1], self.param['nlive_p'],
+                                 settings, f_live=self.param['nautilus_f_live'])
         parameters, n_params, self._ppf = self._prepare_run()
 
         distributed = None
@@ -211,7 +239,7 @@ class NAUTILUS(BAYESIAN_SAMPLER):
         with self._mpi_stage():
             if is_root:
                 try:
-                    sampler = self._sample(n_params, checkpoint, distributed)
+                    sampler = self._sample(n_params, checkpoint, distributed, settings)
                 finally:
                     if distributed is not None:
                         distributed.stop()
@@ -224,7 +252,11 @@ class NAUTILUS(BAYESIAN_SAMPLER):
                          chains=[prefix + '.txt', prefix + 'mode_labels.dat'],
                          spectra=self._parallel_spectra)
 
-    def _sample(self, n_params, checkpoint, distributed):
+    def _sample(self, n_params, checkpoint, distributed, settings=None):
+        if checkpoint and settings is None:
+            settings = _checkpoint_settings(self.param)
+            check_checkpoint(checkpoint, n_params, self.param['nlive_p'], settings,
+                             f_live=self.param['nautilus_f_live'])
         if distributed is None:
             likelihood = self._nautilus_loglike
             options = dict(pool=self.param['n_cpus'])
@@ -233,10 +265,12 @@ class NAUTILUS(BAYESIAN_SAMPLER):
             # worker count with at least 100 points. No local process pools.
             likelihood = distributed
             options = dict(vectorized=True, n_batch=math.ceil(100 / MPIsize) * MPIsize)
-        sampler = Sampler(
+        engine = _CheckpointSampler if checkpoint else Sampler
+        sampler = engine(
             _unit_cube, likelihood, n_dim=n_params, n_live=self.param['nlive_p'],
             resume=True, filepath=checkpoint, **options,
         )
+        sampler.exorel_settings = settings
         time1 = time.time()
         try:
             sampler.run(f_live=self.param['nautilus_f_live'], n_eff=self.param['nautilus_n_eff'],

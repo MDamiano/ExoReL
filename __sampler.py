@@ -1,3 +1,4 @@
+import hashlib
 import shutil
 
 from .__basics import *
@@ -8,13 +9,14 @@ from .__forward import (
     prepare_forward_parameters,
 )
 from .__plotting import *
+from .__plotting import _posterior_observation_grid
 from .utils.likelihood import gaussian_loglike
 from .utils.prior import (Mp_Rp_prior, gaussian_prior, uniform_prior,
                           coupled_thermal_prior, conditional_water_prior,
                           THERMAL_PARAMETERS)
 from .utils.thermodynamics import InvalidAtmosphereError
 from .utils.warnings_and_errors import InvalidVMRCompositionError
-from . import __version__
+from . import __version__, __fmod_version__, __network_version__
 
 # trying to initiate MPI parallelization
 try:
@@ -34,6 +36,48 @@ if MPIimport:
 else:
     print('MPI disabled')
 
+
+def _checkpoint_settings(param, *, multinest=False):
+    """Record the prior and likelihood inputs, independent of execution and plotting."""
+    ignored = {
+        'n_cpus', 'verbose', 'multimodal', 'max_modes', 'filter_multi_solutions',
+        'calc_likelihood_data', 'n_likelihood_data', 'corner_selected_params', 'truths',
+        'elpd_reference', 'file_output_name', 'output_directory', 'out_dir', 'wkg_dir',
+        'parfile_path', 'pkg_dir', 'fitting_parameters', 'model_n_par', 'spec_sample',
+        'formatted_labels', '_stellar_source_cache', '_stellar_source_message_emitted', 'nlive_p',
+    }
+    if multinest:
+        ignored.difference_update(('nlive_p', 'multimodal', 'max_modes'))
+    settings = {k: v for k, v in param.items()
+                if k not in ignored and not k.startswith(('nautilus_', 'plot_', 'multinest_'))}
+    settings['versions'] = [__version__, __fmod_version__, __network_version__]
+    settings['parameters'] = retrieval_par_and_npar(param)[0]
+    if param['gas_par_space'] in ('clr', 'centered_log_ratio') and param['mod_prior']:
+        filename = f"prior_cube_{len(param['fit_molecules'])}gas.dat"
+        with open(os.path.join(param['pkg_dir'], 'forward_mod', 'Data', 'prior', filename), 'rb') as f:
+            settings['clr_prior'] = hashlib.file_digest(f, 'sha256').hexdigest()
+    if param['physics_model'] == 'dataset':
+        with open(os.path.join(param['dataset_dir'], 'dataset.csv'), 'rb') as f:
+            settings['dataset'] = hashlib.file_digest(f, 'sha256').hexdigest()
+
+    def encode(value):
+        if isinstance(value, interp1d):
+            return [value.x, value.y]
+        if isinstance(value, np.ndarray) and value.ndim:
+            return [str(value.dtype), value.shape, hashlib.sha256(value.tobytes()).hexdigest()]
+        if isinstance(value, (np.generic, np.ndarray)):
+            return value.item()
+        raise TypeError(f'Unsupported checkpoint setting of type {type(value).__name__}')
+
+    return json.dumps(settings, default=encode, sort_keys=True)
+
+
+def _changed_settings(previous, current):
+    old, new = json.loads(previous), json.loads(current)
+    return [key for key in sorted(old.keys() | new.keys())
+            if key not in old or key not in new or old[key] != new[key]]
+
+
 class BAYESIAN_SAMPLER:
     """Sampler-independent retrieval model, likelihood, and post-processing.
 
@@ -41,6 +85,8 @@ class BAYESIAN_SAMPLER:
     """
     rt_tables = None
     network_weights = None
+    # Both backends treat values at or below this limit as zero likelihood.
+    REJECTED_LOGLIKE = -1e99
 
     def __init__(self, par):
         self.param = par.copy()
@@ -268,10 +314,10 @@ class BAYESIAN_SAMPLER:
                 )
             return loglikelihood
         except InvalidVMRCompositionError:
-            return -1e99
+            return self.REJECTED_LOGLIKE
         except InvalidAtmosphereError:
             if self.param.get('PT_profile_type') == 'parametric':
-                return -1e99
+                return self.REJECTED_LOGLIKE
             raise
 
     def _prior_loglike(self, cube, ndim, nparams, clr_ppf=None):
@@ -280,14 +326,13 @@ class BAYESIAN_SAMPLER:
         try:
             self._transform_prior(cube, clr_ppf=clr_ppf)
             valid = all(np.isfinite(cube[index]) for index in range(ndim))
-        except InvalidAtmosphereError:
+        except (InvalidAtmosphereError, InvalidVMRCompositionError):
             valid = False
         if not valid:
-            # Coordinates are irrelevant below log_zero, but must stay finite:
-            # even zero-weight NaNs can poison MultiNest's mode moments.
+            # Even zero-weight NaNs can poison MultiNest's mode moments.
             for index, value in enumerate(unit_cube):
                 cube[index] = value
-            return -1e101
+            return self.REJECTED_LOGLIKE
         loglike = self._loglike(cube, ndim, nparams)
         if not np.isfinite(loglike):
             # A NaN or infinite model must not reach the sampler: reject the
@@ -298,7 +343,7 @@ class BAYESIAN_SAMPLER:
                 print(f'Warning: non-finite log-likelihood ({loglike}) rejected at parameters '
                       f'[{values}]. Further occurrences in this process are rejected silently.',
                       file=sys.stderr, flush=True)
-            return -1e101
+            return self.REJECTED_LOGLIKE
         return loglike
 
     def _transform_prior(self, cube, clr_ppf=None):
@@ -405,7 +450,7 @@ class BAYESIAN_SAMPLER:
 
         if self.param['fit_phi']:
             if self.param['obs_numb'] is None:
-                if self.param['phi_err'] is None: 
+                if self.param['phi_err'] is None:
                     cube[par] = uniform_prior(self.param, 'phi', cube[par])  # uniform prior between   0  :  180   -> deg
                 else:
                     cube[par] = gaussian_prior(self.param, 'phi', cube[par])  # gaussian prior -> phi, phase angle
@@ -782,6 +827,49 @@ class BAYESIAN_SAMPLER:
             self.param['spec_sample'] = rank_0_spec + 0.0
             del rank_0, rank_0_spec, rank_0_par
 
+    def _posterior_cache_key(self, chains):
+        """The posterior filenames are shared across samplers and output prefixes."""
+        digest = hashlib.sha256(_checkpoint_settings(self.param).encode())
+        for path in chains:
+            with open(path, 'rb') as chain:
+                digest.update(hashlib.file_digest(chain, 'sha256').digest())
+        return '# posterior_sha256 ' + digest.hexdigest() + '\n'
+
+    def _posterior_cache_matches(self, cache_key, n_modes, n_params):
+        """Check the grid and each solution's dimensions without loading large matrices."""
+        folder = self.param['out_dir']
+
+        def matches(path, rows, cols, axis=None, skip=0):
+            with open(path, 'rb') as stream:
+                for i in range(rows):
+                    fields = stream.readline().split()
+                    if len(fields) != cols:
+                        return False
+                    if axis is not None and i >= skip and float(fields[0]) != axis[i - skip]:
+                        return False
+                return not stream.read(1)
+
+        try:
+            # MultiNest can rewrite an identical chain on resume, changing its timestamp.
+            with open(folder + 'posterior_wavelength_grid.dat') as saved:
+                if cache_key not in saved:
+                    return False
+            grid, _ = _posterior_observation_grid(self, self._observations())
+            draws = int(self.param['n_likelihood_data'])
+            shapes = {
+                'parameters_samples': (draws, n_params),
+                'loglike_per_datapoint': (draws, len(grid)),
+                'random_samples': (len(grid), draws + 1, grid[:, 0]),
+            }
+            if self.param['fit_T'] and self.param['PT_profile_type'] == 'parametric':
+                pressure = self.param['P_standard']
+                # Surface pressure and temperature precede the standard pressure grid.
+                shapes['random_temp_samples'] = (len(pressure) + 2, draws + 1, pressure, 2)
+            return all(matches(folder + f'{name}_sol{mode}.dat', *shape)
+                       for mode in range(n_modes) for name, shape in shapes.items())
+        except (OSError, ValueError):
+            return False
+
     def postprocess(self, prefix, parameters, n_params, results, s, mds_orig, mds,
                     chains=None, spectra=None):
         """Posterior products, plots, and summary statistics shared by all samplers.
@@ -798,26 +886,17 @@ class BAYESIAN_SAMPLER:
                 json.dump(parameters, params_file)  # save parameter names
         self.param['model_n_par'] = len(parameters)
 
-        posterior_files = ['posterior_wavelength_grid.dat']
-        for mode_idx in range(mds_orig):
-            posterior_files.extend(f'{name}_sol{mode_idx}.dat' for name in (
-                'loglike_per_datapoint', 'random_samples', 'parameters_samples',
-            ))
-            if self.param['fit_T'] and self.param['PT_profile_type'] == 'parametric':
-                posterior_files.append(f'random_temp_samples_sol{mode_idx}.dat')
         grid_path = self.param['out_dir'] + 'posterior_wavelength_grid.dat'
         pending_grid = grid_path + '.pending'
-        check_files = False
-        if is_root:
-            check_files = all(os.path.exists(self.param['out_dir'] + name) for name in posterior_files)
-            if check_files:
-                oldest_output = min(os.path.getmtime(self.param['out_dir'] + name) for name in posterior_files)
-                if chains is None:
-                    chains = [prefix + '.txt'] if mds_orig == 1 else [prefix + 'post_separate.dat']
-                check_files = all(os.path.getmtime(path) <= oldest_output for path in chains)
-        check_files = self._bcast(check_files)
+        samples_current = False
+        if is_root and (self.param['calc_likelihood_data'] or os.path.isfile(grid_path)):
+            if chains is None:
+                chains = [prefix + '.txt'] if mds_orig == 1 else [prefix + 'post_separate.dat']
+            cache_key = self._posterior_cache_key(chains)
+            samples_current = self._posterior_cache_matches(cache_key, mds_orig, n_params)
+        samples_current = self._bcast(samples_current)
 
-        if self.param['calc_likelihood_data'] and not check_files:
+        if self.param['calc_likelihood_data'] and not samples_current:
             # Publish the grid only after every mode/rank has been merged.
             if is_root and os.path.exists(grid_path):
                 os.remove(grid_path)
@@ -831,8 +910,11 @@ class BAYESIAN_SAMPLER:
 
             if is_root:
                 self._merge_posterior_files(mds_orig, workers)
+                with open(pending_grid, 'a') as grid:
+                    grid.write(cache_key)
                 os.replace(pending_grid, grid_path)
-        elif self.param['calc_likelihood_data'] and check_files:
+                samples_current = True
+        elif self.param['calc_likelihood_data'] and samples_current:
             if is_root:
                 print('\nPosterior sample files and wavelength grid already exist. Skipping likelihood per data point calculation.')
 
@@ -846,6 +928,20 @@ class BAYESIAN_SAMPLER:
                            np.column_stack([observation[key] for key in columns]))
 
             ### PRODUCE PLOTS FROM HERE ###
+            # MultiNest can report only global statistics when multimodal=False.
+            if not s['modes']:
+                mode = {
+                    'local log-evidence': s.get('global evidence', np.nan),
+                    'local log-evidence error': s.get('global evidence error', np.nan),
+                }
+                if self.param['plot_models'] or self.param['plot_elpd_stats']:
+                    chain = np.atleast_2d(results.get_data())
+                    weights, samples = chain[:, 0], chain[:, 2:]
+                    mean = np.average(samples, axis=0, weights=weights)
+                    mode['maximum'] = samples[np.argmin(chain[:, 1])]  # Minimum -2 ln L.
+                    mode['sigma'] = np.sqrt(np.average((samples - mean)**2, axis=0, weights=weights))
+                s['modes'] = [mode]
+
             cube = np.ones((n_params, mds))
             for i in range(0, mds):
                 if self.param['plot_models'] or self.param['plot_elpd_stats']:
@@ -853,14 +949,14 @@ class BAYESIAN_SAMPLER:
                 if self.param['plot_models']:
                     print(f"\nPlotting solution {i + 1} of {mds} with log-evidence: {s['modes'][i]['local log-evidence']:.2f}\n")
 
-                    plot_nest_spec(self, cube[:, i], solutions=i)
+                    plot_nest_spec(self, cube[:, i], solutions=i, use_samples=samples_current)
                     plot_chemistry(self.param, solutions=i)
                     if self.param['rocky']:
                         plot_mass_radius(self, cube[:, i], solutions=i, sigma=s['modes'][i]['sigma'])
                     if self.param['surface_albedo_parameters'] > 1:
                         plot_surface_albedo(self.param, solutions=i, sigma=s['modes'][i]['sigma'])
 
-                    if os.path.exists(self.param['out_dir'] + f'random_temp_samples_sol{i}.dat') and self.param['fit_T'] and self.param['PT_profile_type'] == 'parametric':
+                    if samples_current and self.param['fit_T'] and self.param['PT_profile_type'] == 'parametric':
                         plot_PT_profile(self, cube[:, i], solutions=i)
                         plot_atmosphere(self, cube[:, i], solutions=i)
                     elif self.param['fit_T'] and self.param['PT_profile_type'] == 'parametric':
@@ -869,7 +965,7 @@ class BAYESIAN_SAMPLER:
                     plot_contribution(self, cube[:, i], solutions=i)
 
                 if self.param['plot_elpd_stats']:
-                    if os.path.exists(self.param['out_dir'] + f'loglike_per_datapoint_sol{i}.dat') and os.path.exists(self.param['out_dir'] + f'parameters_samples_sol{i}.dat'):
+                    if samples_current:
                         elpd_loo_stats(self, parameters, solutions=i, cube=cube[:, i])
                     else:
                         print('\nTo plot elpd statistics, the calculation of the likelihood per data point must be enabled (calc_likelihood_data = True).')
@@ -878,13 +974,9 @@ class BAYESIAN_SAMPLER:
                 # Delegate posterior plotting to centralized plotting module
                 plot_posteriors(self, prefix, results, parameters, mds_orig)
 
-            summary_stats = results.get_stats()
-            if not summary_stats['modes']:
-                summary_stats['modes'] = [{
-                    'local log-evidence': summary_stats.get('global evidence', np.nan),
-                    'local log-evidence error': summary_stats.get('global evidence error', np.nan),
-                }]
-            write_stats_summary_files(self.param, prefix, summary_stats, len(parameters))
+            summary_stats = s if mds_orig == 1 else results.get_stats()
+            write_stats_summary_files(self.param, prefix, summary_stats, len(parameters),
+                                      use_samples=samples_current)
 
         # Keep MPI available for subsequent retrievals in this Python process.
         # mpi4py finalizes it at process exit when it owns initialization.
