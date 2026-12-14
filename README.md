@@ -109,17 +109,26 @@ You can run a retrieval by typing in a python instance or script.py file the fol
 
 `ret.run_retrieval('retrieval_example.json')`
 
-To run the retrieval mode you need to have the MultiNest libraries installed in your system as well as `pymultinest (v2.11)`.
+For `"optimizer": "multinest"`, install the MultiNest libraries and `pymultinest` (v2.11).
 
 `pymultinest` is MPI compatible, therefore, you can run ExoReL to perform the sampling of the retrieval in parallel (you will need to install `mpi4py`):
 
 `mpirun -np 10 python exorel_retrieval.py`
 
 Alternatively, set `"optimizer": "nautilus"` to sample with [Nautilus](https://github.com/johannesulf/nautilus)
-(`pip install nautilus-sampler h5py`). Nautilus runs in parallel with multiprocessing instead of MPI:
-set `"n_cpus"` in the parameter file and run the script with plain `python` (not `mpirun`). Guard the
-script with `if __name__ == "__main__":`, which multiprocessing requires on macOS. `nlive_p` sets the
-number of live points, and `nautilus_f_live`, `nautilus_n_eff`, and `nautilus_resume` control the
+(`pip install nautilus-sampler h5py`). Guard the retrieval call with `if __name__ == "__main__":`.
+
+* **Local multiprocessing** — Run `python exorel_retrieval.py` and set `n_cpus` to the number of
+  local processes for sampling and posterior spectra. The default is 1.
+* **MPI across nodes** — Use `mpi4py` built for the cluster's MPI installation and launch
+  `mpirun -np 512 python -u -m mpi4py exorel_retrieval.py`. All ranks must call the retrieval
+  and share the output directory. With multiple ranks, ExoReL uses the MPI communicator size
+  and ignores `n_cpus`. Only rank zero runs Nautilus and writes the checkpoint and chains.
+  All ranks, including rank zero, evaluate likelihoods and split the posterior spectra.
+  The [Slurm example](examples/nautilus_mpi.sbatch) requests 64 ranks per node on 8 nodes.
+  Set up ExoReL's data files before launching the job so the ranks can reuse the same installation.
+
+`nlive_p` sets the number of live points. `nautilus_f_live`, `nautilus_n_eff`, and `nautilus_resume` control the
 stopping criteria and checkpointing. Resuming stops with an error if the checkpoint was written with a
 different number of fitted parameters or `nlive_p`. Other changes (priors, data, model) are not detected,
 so delete `<name>_checkpoint.hdf5` or use a new output directory after changing the setup. The reported log-evidence uncertainty is Nautilus's statistical estimate, 1/√N_eff; check for

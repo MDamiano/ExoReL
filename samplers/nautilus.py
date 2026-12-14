@@ -1,13 +1,16 @@
 import io
+import math
 import multiprocessing
 import os
+import traceback
 import warnings
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 from scipy.sparse.csgraph import connected_components
 
 from ..__sampler import *
-from ..__sampler import BAYESIAN_SAMPLER, MPIsize
+from ..__sampler import BAYESIAN_SAMPLER, MPIrank, MPIsize
 
 try:
     from nautilus import Sampler
@@ -19,6 +22,39 @@ except ImportError as exc:
 def _unit_cube(x):
     """Identity prior: the physical transform runs inside the likelihood, as with MultiNest."""
     return x
+
+
+class _MPILikelihood:
+    """Distribute each vectorized Nautilus batch over the existing MPI ranks."""
+
+    def __init__(self, comm, loglike):
+        self.comm = comm
+        self.loglike = loglike
+
+    def _evaluate(self, chunk):
+        # Every rank must reach gather, even when a prior or likelihood fails.
+        try:
+            result = np.array([self.loglike(point) for point in chunk], dtype=float)
+        except Exception:
+            result = traceback.format_exc()
+        return self.comm.gather(result, root=0)
+
+    def __call__(self, points):
+        """Rank zero evaluates its own chunk and restores the original point order."""
+        chunk = self.comm.scatter(np.array_split(points, self.comm.size), root=0)
+        results = self._evaluate(chunk)
+        for rank, result in enumerate(results):
+            if isinstance(result, str):
+                raise RuntimeError(f'Nautilus likelihood failed on MPI rank {rank}:\n{result}')
+        return np.concatenate(results)
+
+    def serve(self):
+        """Worker ranks keep their model tables local between batches."""
+        while (chunk := self.comm.scatter(None, root=0)) is not None:
+            self._evaluate(chunk)
+
+    def stop(self):
+        self.comm.scatter([None] * self.comm.size, root=0)
 
 
 def separate_modes(unit, weights, max_modes, n_draws=4000, overlap=0.05, seed=42, patience=5):
@@ -120,6 +156,14 @@ class NAUTILUS(BAYESIAN_SAMPLER):
         return cube
 
     def _parallel_spectra(self, prefix, mds_orig):
+        if MPIsize > 1:
+            workers = min(MPIsize, int(self.param['n_likelihood_data']))
+            if workers < 1:
+                raise ValueError("'n_likelihood_data' must be a positive integer.")
+            with self._mpi_stage():
+                if MPIrank < workers:
+                    self.calc_spectra(prefix, mds_orig, rank=MPIrank, size=workers)
+            return workers
         workers = min(self.param['n_cpus'], int(self.param['n_likelihood_data']))
         if workers <= 1:
             self.calc_spectra(prefix, mds_orig, rank=0, size=1)
@@ -128,18 +172,70 @@ class NAUTILUS(BAYESIAN_SAMPLER):
             pool.starmap(self.calc_spectra, [(prefix, mds_orig, rank, workers) for rank in range(workers)])
         return workers
 
+    @contextmanager
+    def _mpi_stage(self):
+        """Report failures to all ranks before any enters the next collective."""
+        if MPIsize == 1:
+            yield
+            return
+        try:
+            yield
+        except Exception as exc:
+            MPI.COMM_WORLD.allgather(f'{type(exc).__name__}: {exc}')
+            raise
+        for rank, error in enumerate(MPI.COMM_WORLD.allgather(None)):
+            if error is not None:
+                raise RuntimeError(f'Nautilus failed on MPI rank {rank}: {error}')
+
     def run_retrieval(self):
-        if MPIsize > 1:
-            raise RuntimeError("Nautilus parallelizes with multiprocessing: run without mpirun "
-                               "and set 'n_cpus' instead.")
+        if MPIsize == 1 and any(int(os.environ.get(key, 1)) > 1
+                                for key in ('OMPI_COMM_WORLD_SIZE', 'PMI_SIZE')):
+            raise RuntimeError('MPI launch detected but mpi4py sees only one rank. '
+                               'Check that mpi4py matches the MPI launcher.')
+        is_root = self._is_root()
         prefix = self.param['out_dir'] + self.param['name_p'] + '_'
         checkpoint = prefix + 'checkpoint.hdf5' if self.param['nautilus_resume'] else None
         # Before _prepare_run archives the new parfile next to the old checkpoint.
-        check_checkpoint(checkpoint, retrieval_par_and_npar(self.param)[1], self.param['nlive_p'])
+        with self._mpi_stage():
+            if is_root:
+                check_checkpoint(checkpoint, retrieval_par_and_npar(self.param)[1], self.param['nlive_p'])
         parameters, n_params, self._ppf = self._prepare_run()
+
+        distributed = None
+        if MPIsize > 1:
+            distributed = _MPILikelihood(MPI.COMM_WORLD, self._nautilus_loglike)
+            if is_root:
+                print(f'Nautilus: using {MPIsize} MPI ranks for likelihoods (n_cpus ignored).', flush=True)
+
+        results = s = mds_orig = mds = None
+        with self._mpi_stage():
+            if is_root:
+                try:
+                    sampler = self._sample(n_params, checkpoint, distributed)
+                finally:
+                    if distributed is not None:
+                        distributed.stop()
+                results, s, mds_orig, mds = self._write_posterior(sampler, prefix)
+            else:
+                distributed.serve()
+
+        mds_orig = self._bcast(mds_orig)
+        self.postprocess(prefix, parameters, n_params, results, s, mds_orig, mds,
+                         chains=[prefix + '.txt', prefix + 'mode_labels.dat'],
+                         spectra=self._parallel_spectra)
+
+    def _sample(self, n_params, checkpoint, distributed):
+        if distributed is None:
+            likelihood = self._nautilus_loglike
+            options = dict(pool=self.param['n_cpus'])
+        else:
+            # Match Nautilus's default batch rule: a full multiple of the
+            # worker count with at least 100 points. No local process pools.
+            likelihood = distributed
+            options = dict(vectorized=True, n_batch=math.ceil(100 / MPIsize) * MPIsize)
         sampler = Sampler(
-            _unit_cube, self._nautilus_loglike, n_dim=n_params, n_live=self.param['nlive_p'],
-            pool=self.param['n_cpus'], resume=True, filepath=checkpoint,
+            _unit_cube, likelihood, n_dim=n_params, n_live=self.param['nlive_p'],
+            resume=True, filepath=checkpoint, **options,
         )
         time1 = time.time()
         try:
@@ -152,7 +248,9 @@ class NAUTILUS(BAYESIAN_SAMPLER):
                 pool.close()
                 pool.join()
         elapsed((time.time() - time1) * (10 ** 9))
+        return sampler
 
+    def _write_posterior(self, sampler, prefix):
         # Store the posterior in MultiNest's chain layout: weight, -2 lnL, parameters.
         points, log_w, log_l = sampler.posterior()
         keep = np.isfinite(log_w) & np.isfinite(log_l)
@@ -212,6 +310,4 @@ class NAUTILUS(BAYESIAN_SAMPLER):
             get_data=lambda: np.loadtxt(prefix + '.txt', ndmin=2),
             get_stats=lambda: copy.deepcopy(stats),
         )
-        self.postprocess(prefix, parameters, n_params, results, s, mds_orig, mds,
-                         chains=[prefix + '.txt', prefix + 'mode_labels.dat'],
-                         spectra=self._parallel_spectra)
+        return results, s, mds_orig, mds

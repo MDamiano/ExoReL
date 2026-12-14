@@ -141,7 +141,7 @@ def default_parameters():
     param['multinest_verbose'] = False
 
     #### [NAUTILUS_PAR] ####
-    param['n_cpus'] = 1  # Number of processes for Nautilus sampling and posterior spectra
+    param['n_cpus'] = 12  # Local Nautilus processes. Multi-rank MPI runs use the communicator size.
     param['nautilus_f_live'] = 0.01  # Maximum live-set evidence fraction before stopping
     param['nautilus_n_eff'] = 10000  # Minimum effective posterior sample size
     param['nautilus_resume'] = True  # Checkpoint to and resume from <name>_checkpoint.hdf5 (requires h5py)
