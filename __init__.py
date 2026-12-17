@@ -177,8 +177,7 @@ def _ensure_stsynphot_data(pkg_dir: str) -> str:
 
     return setup_stsynphot_data(local_root)
 
-
-_DRIVE_FORWARD_MOD_ID = "1hNBTBQUeuFqgZrF8uXjhUsbARKe0fRDf"
+_DRIVE_FORWARD_MOD_ID = "1Gwoqb2jAFRfidMO-5uyjDTfHj2BQ36ji"
 _DRIVE_NETWORKS_ID = "1XTtvgpC_LBXJ4W-CECCiA6AViWS8H48d"
 
 
