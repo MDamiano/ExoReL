@@ -81,7 +81,7 @@ For reflected-light spectra, select the forward calculation with `physics_model`
 |---|---|---|
 | `radiative_transfer` | `false` | Radiative transfer for each required column |
 | `radiative_transfer` | `true` | Radiative transfer for the cloudy column and H115 for eligible clear columns |
-| `emulator` | Either | H115 predicts clear albedo and C237 applies water-cloud coverage to give disk-averaged albedo |
+| `emulator` | Either | H115 predicts clear albedo and C241 applies water-cloud coverage to give disk-averaged albedo |
 
 ExoReL downloads the optional emulator networks (about 820 MB) on the first run with
 `"physics_model": "emulator"` or `"AI_acceleration": true`. For a cluster with offline compute
@@ -91,7 +91,8 @@ login node using the same shared installation. Alternatively, copy the complete
 installation before launching MPI.
 
 Emulator mode loads `NN_clear_10k.npz` and `NN_cloudy_10k.npz` at startup and skips radiative-transfer tables.
-It supports rocky, isothermal N₂-fill atmospheres with a gray surface and optional mixed water clouds.
+C241 uses 11 tokens, one for the cloud, one for the planet and one for each of nine gases.
+The emulator supports rocky, isothermal N₂-fill atmospheres with a gray surface and optional mixed water clouds.
 For emulator parfiles, `wtr_cld_type` defaults to `mixed`. The native grid has 2,304 wavelengths from
 0.200100 to 1.999528 µm. Dataset `wave_file: "native"` selects samples of this network grid within `wave_range`.
 The emulator abundance-sensitivity plot compares the full retrieved spectrum with spectra computed
