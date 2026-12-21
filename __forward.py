@@ -1672,9 +1672,6 @@ def forward(parameters_dictionary, evaluation=None, phi=None, n_obs=None, retrie
             if prediction is not None:
                 return column_param, *prediction
 
-        # Dataset generation can vary stellar radius, temperature, or
-        # orbital distance after the initial preload. Revalidate the
-        # opacity-grid stellar model and update geometric dilution here.
         column_param = _prepare_python_stellar_irradiance(column_param, **table_kwargs)
         mod = RADIATIVE_TRANSFER_PYTHON(column_param, **table_kwargs)
         alb_wl, alb = mod.run_forward()
