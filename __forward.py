@@ -150,7 +150,6 @@ class RADIATIVE_TRANSFER_PYTHON:
     def __init__(self, param, rt_tables=None):
         self.param = copy.deepcopy(param)
         self.rt_tables = self.param if rt_tables is None else rt_tables
-        self.hazes_calc = param['hazes']
         self._python_core_cache = {}
         self.test = False
 

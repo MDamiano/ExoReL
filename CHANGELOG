@@ -1,4 +1,5 @@
 ## [3.2.2] - 12/21/26
+- Removed the unused `hazes` option and aerosol table loading. Older parameter files with `"hazes": false` still work. Setting it to true raises an error because ExoReL does not model hazes.
 - Removed the C radiative-transfer solver, its wavelength grid, and its build and output files. Radiative transfer now uses Python. The emulator and AI acceleration remain available.
 - Remove `physics_model_code_language` from parameter files. Older Python settings are accepted and discarded. Explicit requests for C raise an error. Remove `canc_metadata` and `core_number` from Python calls.
 

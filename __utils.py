@@ -119,7 +119,6 @@ def default_parameters():
     param['fp_over_fs'] = False  # whether the model return the contrast ratio spectrum as output
     param['flat_albedo'] = False  # whether to use a flat albedo model for the planet
     param['flat_albedo_value'] = None  # which value to use for the flat albedo calculation [0.0, 1.0]
-    param['hazes'] = False  # whether to include and fit hazes during the retrieval
 
     #### [MISC_PAR] ####
     param['output_directory'] = None  # name of the output directory where all the results will be stored. If None, the output will be stored in the working directory
@@ -220,6 +219,8 @@ def default_parameters():
 
 def _remove_legacy_rt_settings(settings):
     """Read older Python configurations without silently switching solvers."""
+    if settings.pop('hazes', False):
+        raise ValueError('Haze modeling is unsupported. Remove "hazes" to run without haze.')
     language = settings.pop('physics_model_code_language', 'Python')
     if settings.get('physics_model', 'radiative_transfer') == 'radiative_transfer' and language != 'Python':
         raise ValueError('Only Python radiative transfer is available. Remove '
@@ -2056,8 +2057,6 @@ def pre_load_variables(param):
         param = load_cross(param)
         param = _prepare_python_stellar_irradiance(param)
         param = load_cia(param)
-        param['aer_h2so4'] = np.loadtxt(param['pkg_dir'] + 'forward_mod/Data/H2SO4AER_CrossM_01.dat')
-        param['aer_s8'] = np.loadtxt(param['pkg_dir'] + 'forward_mod/Data/S8AER_CrossM_01.dat')
 
     if param['rocky']:
     # Mass-Radius diagram
@@ -2126,8 +2125,7 @@ def pre_load_variables(param):
 def separate_forward_tables(param):
     """Transfer ownership of preloaded lookup tables out of the run parameters."""
     keys = {'opact', 'opacp', 'opacw', 'cia', 'photolysis_tables', 'reaction_tables',
-            'species_data', 'species_by_num', 'zone_data', 'aer_h2so4', 'aer_s8',
-            'H2OL_r', 'NH3_r'}
+            'species_data', 'species_by_num', 'zone_data', 'H2OL_r', 'NH3_r'}
     molecules = set(param.get('supported_molecules', ())) | set(param.get('fit_molecules', ()))
     if param.get('gas_fill'):
         molecules.add(param['gas_fill'])
