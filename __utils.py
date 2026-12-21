@@ -29,6 +29,19 @@ MULTI_SOLUTION_DELTA_LOG_EVIDENCE_THRESHOLD = (
     0.5 * MULTI_SOLUTION_SIGMA_THRESHOLD ** 2
 )
 
+# Keep the grid definitions available for portable retrieval checkpoints.
+_PRESSURE_LOG10_PA = (0.0, 12.01, 0.01)
+_C_WAVELENGTH_M = (1e-7, 2e-4, 16000)
+
+
+def _standard_pressure_grid():
+    return 10. ** np.arange(*_PRESSURE_LOG10_PA)
+
+
+def _c_wavelength_grid():
+    low, high, count = _C_WAVELENGTH_M
+    return (10. ** np.linspace(np.log10(low), np.log10(high), count)) * 1e6
+
 
 def default_parameters():
     param = {}
@@ -84,7 +97,7 @@ def default_parameters():
     param['opac_dir'] = None  # directory containing the opacities (this folder will have subdirectories for different spectral resolutions)
     param['use_float32'] = True  # whether or not to use float32 or float64 for the opacities precision
     param['gaseous_planet'] = False  # whether the planet is gaseous or rocky. If False, the surface pressure and albedo will be included in the model and can be fit during retrieval
-    param['P_standard'] = 10. ** np.arange(0.0, 12.01, step=0.01)  # standard pressure grid in Pa
+    param['P_standard'] = _standard_pressure_grid()  # Pa
     param['fit_p0'] = False  # whether to fit the surface parameter during retrieval
     param['fit_ag'] = False  # whether to fit the surface albedo during retrieval
     param['surface_albedo_parameters'] = 1  # how many different surface albedo to fit if 'param['fit_ag']' is True (choose between 1, 3, 5)
@@ -590,7 +603,7 @@ def load_input_spectrum(param):
             param['max_wl'] = max(param['spectrum']['wl'])
 
     if param['physics_model'] == 'radiative_transfer' and param['physics_model_code_language'] == 'C':
-        param['wl_C_grid'] = (10. ** np.linspace(np.log10(1e-7), np.log10(2e-4), 16000)) * 1e6
+        param['wl_C_grid'] = _c_wavelength_grid()  # micron
         param['start_c_wl_grid'] = find_nearest(param['wl_C_grid'], param['min_wl']) - 35
         param['stop_c_wl_grid'] = find_nearest(param['wl_C_grid'], param['max_wl']) + 35
     return param

@@ -3,6 +3,8 @@ import shutil
 
 from .__basics import *
 from .__utils import *
+from .__utils import (_PRESSURE_LOG10_PA, _C_WAVELENGTH_M,
+                      _standard_pressure_grid, _c_wavelength_grid)
 from .__forward import (
     apply_forward_evaluation,
     forward,
@@ -37,6 +39,28 @@ else:
     print('MPI disabled')
 
 
+_CHECKPOINT_GRIDS = {
+    'P_standard': (_standard_pressure_grid, {'log10_arange_Pa': list(_PRESSURE_LOG10_PA)}),
+    'wl_C_grid': (_c_wavelength_grid, {'logspace_m': list(_C_WAVELENGTH_M)}),
+}
+
+# ExoReL 3.2.1 stored only hashes. Reproduced with SVML pow8_ha and macOS
+# arm64 respectively, these grids differ by at most one float64 step.
+_LEGACY_PRESSURE_GRIDS = (
+    ['float64', [1201], '1717e9a292bfa44e4a27ce04a58916802f8966ce6b8b8c7f5e7c11b6d4a995b3'],
+    ['float64', [1201], 'f78557c4219eb8edc6b17fc316e8cae77c41994a75cac7455cb323018f2a1d1b'],
+)
+
+
+def _array_signature(value):
+    # Preserve every numerical bit, independent of the machine's byte order.
+    dtype = str(value.dtype)
+    if value.dtype.kind in 'iufc':
+        dtype = value.dtype.name
+        value = value.astype(value.dtype.newbyteorder('<'), copy=False)
+    return [dtype, list(value.shape), hashlib.sha256(value.tobytes()).hexdigest()]
+
+
 def _checkpoint_settings(param, *, multinest=False):
     """Record the prior and likelihood inputs, independent of execution and plotting."""
     ignored = {
@@ -50,6 +74,13 @@ def _checkpoint_settings(param, *, multinest=False):
         ignored.difference_update(('nlive_p', 'multimodal', 'max_modes'))
     settings = {k: v for k, v in param.items()
                 if k not in ignored and not k.startswith(('nautilus_', 'plot_', 'multinest_'))}
+    # Only built-in grids may differ by roundoff in log10/power across platforms.
+    for key, (generate, definition) in _CHECKPOINT_GRIDS.items():
+        grid = settings.get(key)
+        if isinstance(grid, np.ndarray) and grid.dtype.type is np.float64:
+            reference = generate()
+            if grid.shape == reference.shape and np.allclose(grid, reference, rtol=1e-14, atol=0):
+                settings[key] = definition
     settings['versions'] = [__version__, __fmod_version__, __network_version__]
     settings['parameters'] = retrieval_par_and_npar(param)[0]
     if param['gas_par_space'] in ('clr', 'centered_log_ratio') and param['mod_prior']:
@@ -64,7 +95,7 @@ def _checkpoint_settings(param, *, multinest=False):
         if isinstance(value, interp1d):
             return [value.x, value.y]
         if isinstance(value, np.ndarray) and value.ndim:
-            return [str(value.dtype), value.shape, hashlib.sha256(value.tobytes()).hexdigest()]
+            return _array_signature(value)
         if isinstance(value, (np.generic, np.ndarray)):
             return value.item()
         raise TypeError(f'Unsupported checkpoint setting of type {type(value).__name__}')
@@ -74,6 +105,14 @@ def _checkpoint_settings(param, *, multinest=False):
 
 def _changed_settings(previous, current):
     old, new = json.loads(previous), json.loads(current)
+    # Older checkpoints stored only hashes. Never infer equivalence from shape alone.
+    for key, (generate, definition) in _CHECKPOINT_GRIDS.items():
+        if new.get(key) == definition and isinstance(old.get(key), list):
+            if old[key] == _array_signature(generate()):
+                old[key] = definition
+    if (new.get('P_standard') == {'log10_arange_Pa': [0., 12.01, .01]}
+            and old.get('P_standard') in _LEGACY_PRESSURE_GRIDS):
+        old['P_standard'] = new['P_standard']
     return [key for key in sorted(old.keys() | new.keys())
             if key not in old or key not in new or old[key] != new[key]]
 
