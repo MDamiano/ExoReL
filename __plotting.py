@@ -485,10 +485,6 @@ def plot_nest_spec(mnest, cube, solutions=0, *, use_samples=True):
         mnest.param['min_wl'] = float(np.min(mnest.param['spectrum']['wl']))
         mnest.param['max_wl'] = float(np.max(mnest.param['spectrum']['wl']))
 
-        if mnest.param.get('physics_model') != 'emulator' and mnest.param['physics_model_code_language'] != 'Python':
-            mnest.param['start_c_wl_grid'] = find_nearest(mnest.param['wl_C_grid'], mnest.param['min_wl']) - 35
-            mnest.param['stop_c_wl_grid'] = find_nearest(mnest.param['wl_C_grid'], mnest.param['max_wl']) + 35
-
         # ``forward`` owns the cloudy/clear mixture.
         wl, model = _forward_plot_spectrum(mnest, cube)
         ax.plot(wl, model, color='#404784', linewidth=1.2, label='Best fit')
@@ -572,9 +568,6 @@ def plot_nest_spec(mnest, cube, solutions=0, *, use_samples=True):
             mnest.param['spectrum']['wl'] = temp_spec + 0.0
         mnest.param['min_wl'] = copy.deepcopy(temp_min)
         mnest.param['max_wl'] = copy.deepcopy(temp_max)
-        if mnest.param.get('physics_model') != 'emulator' and mnest.param['physics_model_code_language'] != 'Python':
-            mnest.param['start_c_wl_grid'] = find_nearest(mnest.param['wl_C_grid'], mnest.param['min_wl']) - 35
-            mnest.param['stop_c_wl_grid'] = find_nearest(mnest.param['wl_C_grid'], mnest.param['max_wl']) + 35
 
         # Labels and cosmetics
         _plot_spectrum_residuals(

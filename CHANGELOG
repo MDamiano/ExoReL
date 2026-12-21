@@ -1,3 +1,7 @@
+## [3.2.2] - 12/21/26
+- Removed the C radiative-transfer solver, its wavelength grid, and its build and output files. Radiative transfer now uses Python. The emulator and AI acceleration remain available.
+- Remove `physics_model_code_language` from parameter files. Older Python settings are accepted and discarded. Explicit requests for C raise an error. Remove `canc_metadata` and `core_number` from Python calls.
+
 ## [3.2.1] - 12/14/26
 - Importing ExoReL no longer downloads emulator networks. Runs with `physics_model='emulator'` or `AI_acceleration=True` download missing or outdated networks on demand. For offline runs, call `ExoReL.setup_emulator_networks()` in advance on a connected host using the same installation.
 - Nautilus records the live fraction at the end of exploration and refuses to resume completed exploration if it cannot verify the requested `nautilus_f_live` threshold.

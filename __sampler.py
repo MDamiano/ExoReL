@@ -3,8 +3,7 @@ import shutil
 
 from .__basics import *
 from .__utils import *
-from .__utils import (_PRESSURE_LOG10_PA, _C_WAVELENGTH_M,
-                      _standard_pressure_grid, _c_wavelength_grid)
+from .__utils import _PRESSURE_LOG10_PA, _standard_pressure_grid
 from .__forward import (
     apply_forward_evaluation,
     forward,
@@ -41,7 +40,6 @@ else:
 
 _CHECKPOINT_GRIDS = {
     'P_standard': (_standard_pressure_grid, {'log10_arange_Pa': list(_PRESSURE_LOG10_PA)}),
-    'wl_C_grid': (_c_wavelength_grid, {'logspace_m': list(_C_WAVELENGTH_M)}),
 }
 
 # ExoReL 3.2.1 stored only hashes. Reproduced with SVML pow8_ha and macOS
@@ -262,10 +260,8 @@ class BAYESIAN_SAMPLER:
             'phi': phi,
             'n_obs': n_obs,
             'retrieval_mode': retrieval_mode,
-            'core_number': MPIrank,
             'albedo_calc': self.param['albedo_calc'],
             'fp_over_fs': self.param['fp_over_fs'],
-            'canc_metadata': True,
         }
         if return_native:
             forward_kwargs['return_native'] = True
@@ -515,7 +511,7 @@ class BAYESIAN_SAMPLER:
             base_param = copy.deepcopy(self.param)
             base_param.update(copy.deepcopy(getattr(self, '_base_vmr', {})))
         prepare = prepare_forward_parameters if prepare_atmosphere else apply_forward_evaluation
-        self.param = prepare(base_param, evaluation=evaluation, core_number=None)
+        self.param = prepare(base_param, evaluation=evaluation)
 
 
     def calc_spectra(self, prefix, mds_orig, rank=None, size=None):
@@ -658,7 +654,7 @@ class BAYESIAN_SAMPLER:
                 if self.param['fit_T'] and self.param['PT_profile_type'] == 'parametric':
                     evaluation = self._cube_to_evaluation(cube)
                     temp_param = prepare_forward_parameters(
-                        self.param, evaluation=evaluation, core_number=None,
+                        self.param, evaluation=evaluation,
                         clear_clouds=True,
                     )
                     # The final boundary is the exact sampled P0, which need
@@ -800,9 +796,6 @@ class BAYESIAN_SAMPLER:
             copy_parfile_to_output(self.param)
 
             print(f"Running ExoReL – version {__version__}")
-            # check if the run is done, in case clean c meta files
-            if not os.path.isfile(self.param['out_dir'] + self.param['name_p'] + '_params.json'):
-                clean_c_files(self.param['pkg_dir'])
             if self.param['rocky']:
                 print('Using ExoReL-R for small planets')
                 if self.param['gas_par_space'] in ('clr', 'centered_log_ratio'):

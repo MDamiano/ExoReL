@@ -62,12 +62,11 @@ density during that coordinate transformation. If `use_float32` is enabled,
 the returned stellar wavelength and flux arrays are stored as `float32`; native
 high-resolution files are still parsed at `float64` precision before rebinning.
 
-The Python radiative-transfer branch also evaluates this same selected stellar
+The Python radiative-transfer solver also evaluates this same selected stellar
 model directly on the molecular-opacity grid. Its surface flux density is
 converted from W m⁻² µm⁻¹ to W m⁻² nm⁻¹ and diluted to the planet by
 `(Rs * R_sun / (major-a * au))²`. The observational `starfx` arrays remain
-separate, bin-integrated quantities. The C radiative-transfer branch continues
-to use its legacy `solar0.txt` illumination spectrum.
+separate, bin-integrated quantities.
 
 ```json
 "stellar_dir": "/path/to/downloaded/SVO/stellar_spectra"

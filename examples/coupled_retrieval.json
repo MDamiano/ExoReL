@@ -43,7 +43,6 @@
   "tau_join": -4.0,
   "gamma": -0.5228787453,
   "eta": 0.1,
-  "physics_model_code_language": "Python",
   "meta": 0.0,
   "Loggs": 4.5,
   "fit_p_size": false,

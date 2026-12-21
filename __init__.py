@@ -1,4 +1,4 @@
-__version__ = '3.2.1'
+__version__ = '3.2.2'
 __fmod_version__ = '3.3'
 __network_version__ = '1.0'
 
@@ -189,6 +189,16 @@ def _version_matches(marker_path: str, expected: str) -> bool:
         return False
 
 
+def _forward_model_member(path: str) -> bool:
+    # The 3.3 archive also contains the retired solver and its example runs.
+    _, _, relative = path.partition("/")
+    return not (
+        relative.endswith((".c", ".h", ".textClipping"))
+        or relative.startswith("Result/")
+        or relative == "Data/solar0.txt"
+    )
+
+
 def _download_drive_zip(file_id: str, name: str, destination: str) -> None:
     """Download a public Google Drive ZIP archive and extract it into ``destination``."""
     try:
@@ -214,7 +224,10 @@ def _download_drive_zip(file_id: str, name: str, destination: str) -> None:
         if not zipfile.is_zipfile(archive_path):
             raise RuntimeError(f"Downloaded {name} file is not a valid ZIP archive.")
         with zipfile.ZipFile(archive_path, "r") as zip_ref:
-            zip_ref.extractall(destination)
+            members = None
+            if name == "forward_mod":
+                members = [m for m in zip_ref.infolist() if _forward_model_member(m.filename)]
+            zip_ref.extractall(destination, members=members)
     shutil.rmtree(os.path.join(destination, "__MACOSX"), ignore_errors=True)
 
 

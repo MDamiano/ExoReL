@@ -1,5 +1,6 @@
 from .__basics import *
 from .__utils import *
+from .__utils import _remove_legacy_rt_settings
 from .__forward import *
 from .utils.warnings_and_errors import InvalidVMRCompositionError
 from .utils.prior import Mp_Rp_prior, THERMAL_PARAMETERS, conditional_join_temperature, conditional_water_prior
@@ -391,6 +392,7 @@ def validate_dataset_settings(param, append=False):
     if os.path.isfile(path):
         with open(path) as stream:
             saved = json.load(stream).get('resume_settings', {})
+        _remove_legacy_rt_settings(saved)
         if append:
             # A new batch may change noise settings, but must share the same atmosphere model.
             keys = ('PT_profile_type', 'gas_par_space', 'gas_fill', 'P0', 'rocky',
@@ -1088,7 +1090,7 @@ class GEN_DATASET:
                 'save_derived_temperatures', 'albedo_calc', 'fp_over_fs',
             )
             if uses_native_dataset_grid(self.param):
-                resume_keys += ('wave_file', 'wave_range', 'physics_model_code_language', 'opac_data')
+                resume_keys += ('wave_file', 'wave_range', 'physics_model', 'opac_data')
             if self.param['PT_profile_type'] == 'parametric':
                 resume_keys += ('molar_heat_capacities', 'H2_He_ratio')
                 if not self.param.get('mixed_planet_class'):
@@ -1342,10 +1344,8 @@ class GEN_DATASET:
                         self.param,
                         evaluation=None,
                         retrieval_mode=False,
-                        core_number=rank,
                         albedo_calc=self.param['albedo_calc'],
                         fp_over_fs=self.param['fp_over_fs'],
-                        canc_metadata=True,
                         return_clear_spectrum=save_clear,
                         rt_tables=self.rt_tables, network_weights=self.network_weights,
                     )

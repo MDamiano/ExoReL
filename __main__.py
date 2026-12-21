@@ -38,12 +38,11 @@ class RETRIEVAL:
 
 
 class CREATE_SPECTRUM:
-    def __init__(self, canc_metadata=False, verbose=True):
+    def __init__(self, verbose=True):
         param = default_parameters()
         param['pkg_dir'] = pkg_dir
         self.param = copy.deepcopy(param)
         self.param['ret_mode'] = False
-        self.canc_metadata = canc_metadata
         self.param['verbose'] = verbose
 
     def run_forward(self, parfile, return_data=False):
@@ -176,7 +175,7 @@ class CREATE_SPECTRUM:
 
         wl, model = forward(
             self.param, retrieval_mode=self.param['ret_mode'], albedo_calc=self.param['albedo_calc'],
-            fp_over_fs=self.param['fp_over_fs'], canc_metadata=self.canc_metadata,
+            fp_over_fs=self.param['fp_over_fs'],
             rt_tables=self.rt_tables, network_weights=self.network_weights,
         )
 
@@ -204,12 +203,11 @@ class CREATE_SPECTRUM:
 
 
 class CREATE_DATASET:
-    def __init__(self, canc_metadata=True, verbose=False):
+    def __init__(self, verbose=False):
         param = default_parameters()
         param['pkg_dir'] = pkg_dir
         self.param = copy.deepcopy(param)
         self.param['ret_mode'] = False
-        self.param['canc_metadata'] = canc_metadata
         self.param['verbose'] = verbose
 
     def run_forward(self, parfile):

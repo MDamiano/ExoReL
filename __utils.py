@@ -29,18 +29,12 @@ MULTI_SOLUTION_DELTA_LOG_EVIDENCE_THRESHOLD = (
     0.5 * MULTI_SOLUTION_SIGMA_THRESHOLD ** 2
 )
 
-# Keep the grid definitions available for portable retrieval checkpoints.
+# Keep the pressure grid definition available for portable retrieval checkpoints.
 _PRESSURE_LOG10_PA = (0.0, 12.01, 0.01)
-_C_WAVELENGTH_M = (1e-7, 2e-4, 16000)
 
 
 def _standard_pressure_grid():
     return 10. ** np.arange(*_PRESSURE_LOG10_PA)
-
-
-def _c_wavelength_grid():
-    low, high, count = _C_WAVELENGTH_M
-    return (10. ** np.linspace(np.log10(low), np.log10(high), count)) * 1e6
 
 
 def default_parameters():
@@ -68,7 +62,6 @@ def default_parameters():
     param['gp'] = None  # Planet surface gravity [m/s^2]
     param['Tp'] = None  # Planet surface temperature [K]
     param['Tirr'] = 394.109  # Irradiation Temperature at 1 AU related to the Sun case [K]
-    param['Tint'] = 110.0  # Retained for the unchanged legacy C backend
     param['T_surface'] = None  # Required temperature at bottom pressure P0 [K]
     param['T_join'] = 200.0  # Temperature at the adiabat/radiative join [K]
     param['tau_join'] = -4.0  # log10(thermal optical depth at join) in input files
@@ -81,17 +74,14 @@ def default_parameters():
     param['Ag'] = None  # Surface albedo
 
     #### [ATMOSPHERIC_PAR] ####
-    param['fhaze'] = 1e-36  # flux haze -- NOT IN USE
     param['cld_frac'] = 1.0  # cloud fraction
     param['adjust_VMR_gases'] = True  # Preserve dry-gas ratios when condensable vapor is depleted
     param['use_adaptive_grid'] = True  # Split the atmosphere altitude in the same number of layers below, within, and above the clouds
     param['n_layer'] = 100  # Number of layers of the atmosphere
     param['KE'] = 1.0  # Eddy diffusion coefficient in m2/s
-    param['opar'] = 3.0  # correct the Rossland mean opacity at low pressure
 
     #### [MODEL_PAR] ####
     param['physics_model'] = 'radiative_transfer'  # choose between 'radiative_transfer', 'dataset', or 'emulator'
-    param['physics_model_code_language'] = 'Python' # choose between 'C' and 'Python'
     param['AI_acceleration'] = False  # whether to use the AI emulator for the clear column of the forward model (only for isothermal PT profile and without H2).
     param['opac_data'] = '2k'  # spectral resolution of the opacities
     param['opac_dir'] = None  # directory containing the opacities (this folder will have subdirectories for different spectral resolutions)
@@ -228,6 +218,17 @@ def default_parameters():
     return param
 
 
+def _remove_legacy_rt_settings(settings):
+    """Read older Python configurations without silently switching solvers."""
+    language = settings.pop('physics_model_code_language', 'Python')
+    if settings.get('physics_model', 'radiative_transfer') == 'radiative_transfer' and language != 'Python':
+        raise ValueError('Only Python radiative transfer is available. Remove '
+                         'physics_model_code_language to use it.')
+    for key in ('Tint', 'fhaze', 'opar', 'core_number', 'canc_metadata',
+                'wl_C_grid', 'start_c_wl_grid', 'stop_c_wl_grid'):
+        settings.pop(key, None)
+
+
 def read_parfile(param, parfile=None):
     cwd = os.getcwd()
     if parfile is None:
@@ -240,6 +241,7 @@ def read_parfile(param, parfile=None):
 
     with open(parfile_path, 'r') as f:
         paramdata = json.load(f)
+    _remove_legacy_rt_settings(paramdata)
     if paramdata.get('physics_model') == 'emulator':
         paramdata.setdefault('wtr_cld_type', 'mixed')
     for key, value in paramdata.items():
@@ -301,9 +303,6 @@ def validate_spectrum_offsets(param):
 
 
 def setup_param_dict(param):
-    if param['physics_model'] == 'radiative_transfer' and param['physics_model_code_language'] not in ('Python', 'C'):
-        raise ValueError('physics_model_code_language must be "Python" or "C" for radiative transfer. '
-                         'To use the emulator, set "physics_model": "emulator".')
     validate_spectrum_offsets(param)
     if param['obs_numb'] is not None:
         param['obs_numb'] = int(param['obs_numb'])
@@ -490,8 +489,7 @@ def calc_mean_mol_mass(param):
 
 
 def uses_native_dataset_grid(param):
-    return (param.get('gen_dataset_mode', False) and param.get('wave_file') == 'native'
-            and (param['physics_model'] == 'emulator' or param['physics_model_code_language'] == 'Python'))
+    return param.get('gen_dataset_mode', False) and param.get('wave_file') == 'native'
 
 
 def _set_native_dataset_grid(wavelength_um, param):
@@ -602,21 +600,12 @@ def load_input_spectrum(param):
             param['min_wl'] = min(param['spectrum']['wl'])
             param['max_wl'] = max(param['spectrum']['wl'])
 
-    if param['physics_model'] == 'radiative_transfer' and param['physics_model_code_language'] == 'C':
-        param['wl_C_grid'] = _c_wavelength_grid()  # micron
-        param['start_c_wl_grid'] = find_nearest(param['wl_C_grid'], param['min_wl']) - 35
-        param['stop_c_wl_grid'] = find_nearest(param['wl_C_grid'], param['max_wl']) + 35
     return param
 
 
 def find_nearest(array, value):
     idx = np.nanargmin(np.absolute(array - value))
     return idx
-
-
-def alphabet():
-    alfalecter = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'x', 'y', 'w', 'z']
-    return alfalecter[random.randint(0, len(alfalecter)-1)]
 
 
 def particlesizef(g, T, P, M, MM, KE, deltaP):
@@ -2057,7 +2046,7 @@ def pre_load_variables(param):
         from .forward_mod.AI_emulator import load_weights
         param['AI_weights'] = load_weights()
 
-    if not emulator and param['physics_model_code_language'] == 'Python':
+    if not emulator:
         zone_data = np.genfromtxt(param['pkg_dir'] + 'forward_mod/Data/zone_Earth_Full.dat', dtype=str, skip_header=1)
         if zone_data.ndim == 1 and zone_data.size:
             zone_data = zone_data.reshape(1, -1)
@@ -2959,34 +2948,6 @@ def add_noise(param, data, noise_model=0):
             spectrum = gaussian_noise_curated(spectrum)
 
     return spectrum
-
-
-def clean_c_files(directory):
-    file_list = glob.glob(directory + 'forward_mod/core_*.c')
-    if len(file_list) > 0:
-        for i in file_list:
-            os.system('rm ' + i)
-
-    file_list = glob.glob(directory + 'forward_mod/par_*.h')
-    if len(file_list) > 0:
-        for i in file_list:
-            os.system('rm ' + i)
-
-    file_list = glob.glob(directory + 'forward_mod/None*')
-    if len(file_list) > 0:
-        for i in file_list:
-            os.system('rm ' + i)
-
-    for j in range(0, 10):
-        file_list = glob.glob(directory + 'forward_mod/' + str(j) + '*')
-        if len(file_list) > 0:
-            for i in file_list:
-                os.system('rm ' + i)
-
-    file_list = glob.glob(directory + 'forward_mod/Result/Retrieval_*')
-    if len(file_list) > 0:
-        for i in file_list:
-            os.system('rm -rf ' + i)
 
 
 def reso_range(start, finish, res, bins=False):
