@@ -89,7 +89,7 @@ def _fill_spectral_band(ax, observation, lower, upper, **kwargs):
 def _plot_spectrum_residuals(ax, observation, model, model_interval=None, residual_interval=None):
     """Raw data-minus-model residuals with measurement errors and model bounds.
 
-    Model intervals are relative to the best-fit model. Alternatively,
+    Subtracting model bounds from the data reverses their order. Alternatively,
     residual_interval contains quantiles of data + sampled offset - sampled model.
     Both are separate from measurement errors.
     """
@@ -102,9 +102,11 @@ def _plot_spectrum_residuals(ax, observation, model, model_interval=None, residu
         raise ValueError('Residuals require finite, positive measurement uncertainties.')
     residual = data - model
     extents = [np.abs(residual) + uncertainty]
-    if model_interval is not None or residual_interval is not None:
-        lower, upper = (np.asarray(residual_interval) if residual_interval is not None
-                        else np.asarray(model_interval) - model)
+    if residual_interval is None and model_interval is not None:
+        model_lower, model_upper = np.asarray(model_interval)
+        residual_interval = data - model_upper, data - model_lower
+    if residual_interval is not None:
+        lower, upper = residual_interval
         _fill_spectral_band(ax, observation, lower, upper,
                             color='#404784', alpha=.25, linewidth=0, zorder=0,
                             label='_nolegend_')
@@ -457,7 +459,7 @@ def plot_nest_spec(mnest, cube, solutions=0, *, use_samples=True):
             int(mnest.param.get('model_n_par', np.size(cube))),
         )
         observed_wavelength = np.asarray(mnest.param['spectrum']['wl']).copy()
-        residual_interval = None
+        model_interval = None
 
         # Data
         ax.errorbar(
@@ -516,7 +518,7 @@ def plot_nest_spec(mnest, cube, solutions=0, *, use_samples=True):
 
             # Match the upper panel's model-uncertainty widths, evaluated in
             # the original data bins; no division by measurement uncertainty.
-            residual_interval = tuple(
+            model_interval = tuple(
                 np.maximum(model_native + np.interp(
                     observed_wavelength, sample_wavelength, quantile - q50,
                     left=np.nan, right=np.nan,
@@ -571,7 +573,7 @@ def plot_nest_spec(mnest, cube, solutions=0, *, use_samples=True):
 
         # Labels and cosmetics
         _plot_spectrum_residuals(
-            residual_ax, mnest.param['spectrum'], model_native, residual_interval,
+            residual_ax, mnest.param['spectrum'], model_native, model_interval=model_interval,
         )
         handles, labels = ax.get_legend_handles_labels()
         order = sorted(range(len(labels)), key=lambda i: labels[i] != 'Data')
