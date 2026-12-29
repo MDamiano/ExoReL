@@ -26,20 +26,23 @@ class RETRIEVAL:
             self.param = take_star_spectrum(self.param)
 
         if self.param['optimizer'] == 'multinest':
-            from ExoReL.__multinest import MULTINEST # type: ignore
+            from ExoReL.samplers.multinest import MULTINEST # type: ignore
             bayes = MULTINEST(self.param)
+            bayes.run_retrieval()
+        elif self.param['optimizer'] == 'nautilus':
+            from ExoReL.samplers.nautilus import NAUTILUS # type: ignore
+            bayes = NAUTILUS(self.param)
             bayes.run_retrieval()
         else:
             pass
 
 
 class CREATE_SPECTRUM:
-    def __init__(self, canc_metadata=False, verbose=True):
+    def __init__(self, verbose=True):
         param = default_parameters()
         param['pkg_dir'] = pkg_dir
         self.param = copy.deepcopy(param)
         self.param['ret_mode'] = False
-        self.canc_metadata = canc_metadata
         self.param['verbose'] = verbose
 
     def run_forward(self, parfile, return_data=False):
@@ -69,9 +72,11 @@ class CREATE_SPECTRUM:
         self.param = validate_vmr_composition(self.param)
         self.param = validate_cloud_species_configuration(self.param)
 
-        if not self.param['albedo_calc'] and not self.param['fp_over_fs']:
+        if (not self.param['albedo_calc'] and not self.param['fp_over_fs']
+                and self.param['physics_model'] != 'emulator'):
             self.param = take_star_spectrum(self.param)
         self.param = pre_load_variables(self.param)
+        self.rt_tables, self.network_weights = separate_forward_tables(self.param)
 
         if self.param['verbose']:
             print('Calculating the Planetary Albedo')
@@ -122,10 +127,8 @@ class CREATE_SPECTRUM:
             if self.param['PT_profile_type'] == 'isothermal':
                 print('Tp \t\t = \t' + str(self.param['Tp']))
             elif self.param['PT_profile_type'] == 'parametric':
-                print('Log(k_th) \t = \t' + str(np.log10(self.param['kappa_th'])))
-                print('Log(gamma) \t = \t' + str(np.log10(self.param['gamma'])))
-                print('beta \t\t = \t' + str(self.param['beta']))
-                print('Tint \t\t = \t' + str(self.param['Tint']))
+                for name in ('T_surface', 'T_join', 'tau_join', 'gamma', 'eta'):
+                    print(name + ' \t = \t' + str(self.param[name]))
             else:
                 print('P-T profile loaded from file.')
             if self.param['surface_albedo_parameters'] == int(1):
@@ -170,7 +173,11 @@ class CREATE_SPECTRUM:
 
         time1 = time.time()
 
-        wl, model = forward(self.param, retrieval_mode=self.param['ret_mode'], albedo_calc=self.param['albedo_calc'], fp_over_fs=self.param['fp_over_fs'], canc_metadata=self.canc_metadata)
+        wl, model = forward(
+            self.param, retrieval_mode=self.param['ret_mode'], albedo_calc=self.param['albedo_calc'],
+            fp_over_fs=self.param['fp_over_fs'],
+            rt_tables=self.rt_tables, network_weights=self.network_weights,
+        )
 
         time2 = time.time()
         if self.param['verbose']:
@@ -196,55 +203,18 @@ class CREATE_SPECTRUM:
 
 
 class CREATE_DATASET:
-    def __init__(self, canc_metadata=True, verbose=False):
+    def __init__(self, verbose=False):
         param = default_parameters()
         param['pkg_dir'] = pkg_dir
         self.param = copy.deepcopy(param)
         self.param['ret_mode'] = False
-        self.param['canc_metadata'] = canc_metadata
         self.param['verbose'] = verbose
 
     def run_forward(self, parfile):
         self.param = read_parfile(self.param, parfile)
+        self.param['gen_dataset_mode'] = True
         self.param = setup_param_dict(self.param)
         self.param = load_input_spectrum(self.param)
         from ExoReL.__gendataset import GEN_DATASET # type: ignore
         ob = GEN_DATASET(self.param)
         ob.run()
-
-
-# class TRAIN_NN:
-#     def __init__(self):
-#         param = default_parameters()
-#         param['pkg_dir'] = pkg_dir
-#         self.param = copy.deepcopy(param)
-
-#     def run_training(self, parfile):
-#         config = read_parfile(self.param, parfile)
-#         network_cfg = config.get('network_training')
-#         if not isinstance(network_cfg, dict):
-#             raise RuntimeError('Parfile must contain a "network_training" section with configuration values.')
-
-#         dataset_dir = network_cfg.get('dataset_dir') or config.get('dataset_dir')
-#         output_dir = (
-#             network_cfg.get('output_directory')
-#             or network_cfg.get('output_dir')
-#             or config.get('output_directory')
-#             or config.get('out_dir')
-#         )
-#         if dataset_dir is None or output_dir is None:
-#             raise RuntimeError('Training configuration must provide dataset_dir and output_directory.')
-
-#         cleaned_network_cfg = {
-#             key: value
-#             for key, value in network_cfg.items()
-#             if key not in {'dataset_dir', 'output_dir', 'output_directory'}
-#         }
-
-#         payload = {
-#             'dataset_dir': dataset_dir,
-#             'output_directory': output_dir,
-#             "out_net_name": config.get("out_net_name"),
-#             'network_training': cleaned_network_cfg,
-#         }
-#         run_training(payload)

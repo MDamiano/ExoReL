@@ -1,8 +1,10 @@
 from .__basics import *
 from .__utils import *
+from .__utils import _remove_legacy_rt_settings
 from .__forward import *
 from .utils.warnings_and_errors import InvalidVMRCompositionError
-from .utils.prior import Mp_Rp_prior
+from .utils.prior import Mp_Rp_prior, THERMAL_PARAMETERS, conditional_join_temperature, conditional_water_prior
+from .utils.thermodynamics import InvalidAtmosphereError, vapor_pressure_limit, coupled_temperature_profile
 from . import __version__
 
 # trying to initiate MPI parallelization
@@ -176,6 +178,109 @@ def finite_dataset_row_mask(X_scaled, param, par):
     return finite
 
 
+def validate_dataset_thermal_row(param, values):
+    """Check the decoded column on the same pressure grid used by forward().
+
+    This runs before a design row is persisted or dispatched to a worker.
+    The temperature evaluator only reads scalar composition and thermal inputs.
+    """
+    atmosphere = param.copy()
+    for name in ('T_surface', 'T_join', 'tau_join', 'gamma', 'eta'):
+        if name in values:
+            atmosphere[name] = 10.0 ** values[name] if name in ('tau_join', 'gamma') else values[name]
+    space = param['gas_par_space']
+    species = param['fit_molecules']
+    if space == 'partial_pressure':
+        partials = {mol: 10.0 ** values[mol] for mol in species}
+        atmosphere['P0'] = sum(partials.values())
+        for mol, partial in partials.items():
+            atmosphere['vmr_' + mol] = partial / atmosphere['P0']
+    else:
+        if 'P0' in values:
+            atmosphere['P0'] = 10.0 ** values['P0']
+        if space in ('clr', 'centered_log_ratio'):
+            atmosphere, _ = clr_to_vmr(atmosphere, values)
+        else:
+            for mol in species:
+                if mol in values:
+                    atmosphere['vmr_' + mol] = 10.0 ** values[mol]
+            fill = atmosphere.get('gas_fill')
+            if fill is not None:
+                atmosphere['vmr_' + fill] = 1.0 - sum(float(atmosphere['vmr_' + mol]) for mol in species)
+    if param.get('mixed_planet_class', False):
+        gaseous = values.get('Mp', param.get('Mp', 0.0)) >= PLANET_CLASS_MASS_THRESHOLD_MJ
+        atmosphere['rocky'] = not gaseous
+    p0 = float(atmosphere['P0'])
+    if not np.isfinite(p0) or p0 <= 1.0:
+        raise InvalidAtmosphereError('Parametric surface pressure must exceed the 1 Pa model top.')
+    grid = 10.0 ** np.arange(0.0, np.log10(p0) + 0.01, step=0.01)
+    atmosphere['P'] = np.r_[grid[grid < p0 * (1.0 - 1e-12)], p0]
+    coupled_temperature_profile(atmosphere)
+
+
+def scale_dataset_design(unit_values, param, par, lower, upper):
+    """Scale a design and condition water/join temperature before CSV storage.
+
+    Saved design coordinates are the actual sampled values, so resume does
+    not apply these conditional transformations a second time. tau_join and
+    gamma coordinates and bounds are log10, as in retrievals.
+    """
+    scaled = sp.stats.qmc.scale(unit_values, lower, upper)
+    if param.get('PT_profile_type') != 'parametric':
+        return scaled
+    columns = [dataset_column_name(str(name)) for name in par]
+    indices = {name: index for index, name in enumerate(columns)}
+    space = param['gas_par_space']
+    prior_param = param.copy()
+    prefix = ('pp' if space == 'partial_pressure' else
+              'clr' if space in ('clr', 'centered_log_ratio') else 'vmr')
+    if 'H2O' in indices:
+        water_index = indices['H2O']
+        prior_param[prefix + 'H2O_range'] = [lower[water_index], upper[water_index]]
+    if 'T_join' in indices:
+        j = indices['T_join']
+        prior_param['T_join_range'] = [lower[j], upper[j]]
+
+    for row_index, row in enumerate(scaled):
+        values = dict(zip(columns, row))
+        try:
+            Ts = float(values.get('T_surface', param.get('T_surface')))
+            # Validate the temperature even for designs without sampled water.
+            es = float(vapor_pressure_limit(Ts))
+            if 'T_join' in indices:
+                j = indices['T_join']
+                row[j] = conditional_join_temperature(prior_param, unit_values[row_index, j], Ts)
+            elif float(param['T_join']) > Ts:
+                raise InvalidAtmosphereError('Fixed T_join exceeds sampled T_surface.')
+            pressure = (10.0 ** values['P0'] if 'P0' in values else param.get('P0'))
+            gases = {mol: values[mol] for mol in param['fit_molecules'] if mol in values}
+            if 'H2O' in indices:
+                j = indices['H2O']
+                row[j] = conditional_water_prior(
+                    prior_param, unit_values[row_index, j], Ts,
+                    P0=pressure, gas_coordinates=gases,
+                )
+            elif space in ('vmr', 'volume_mixing_ratio'):
+                # If water is the filler it has no independent coordinate;
+                # retain the original dry-gas prior and reject invalid draws.
+                q = (1.0 - sum(10.0 ** v for v in gases.values())
+                     if param.get('gas_fill') == 'H2O'
+                     else float(param.get('vmr_H2O', 0.0)))
+                if q * float(pressure) > es * (1.0 + 1.0e-12):
+                    raise InvalidAtmosphereError('Fixed/filler water exceeds saturation.')
+            elif space in ('clr', 'centered_log_ratio') and param.get('gas_fill') == 'H2O':
+                z = np.asarray(list(gases.values()), dtype=float)
+                q = float(clr_inv(np.r_[z, -z.sum()])[-1])
+                if q * float(pressure) > es * (1.0 + 1.0e-12):
+                    raise InvalidAtmosphereError('Filler water exceeds saturation.')
+            validate_dataset_thermal_row(param, dict(zip(columns, row)))
+        except InvalidAtmosphereError:
+            # Resample unsupported conditioning states rather than clipping
+            # the sampled abundance or writing a spectrum from a different row.
+            scaled[row_index, :] = np.nan
+    return scaled
+
+
 def replace_nonfinite_dataset_rows(X_scaled, param, par, lower, upper, draw_unit_samples):
     finite = finite_dataset_row_mask(X_scaled, param, par)
     bad_rows = np.flatnonzero(~finite)
@@ -191,7 +296,7 @@ def replace_nonfinite_dataset_rows(X_scaled, param, par, lower, upper, draw_unit
     X_clean = X_scaled.copy()
     while bad_rows.size > 0 and attempts < max_attempts:
         attempts += 1
-        X_candidates = sp.stats.qmc.scale(draw_unit_samples(int(bad_rows.size)), lower, upper)
+        X_candidates = scale_dataset_design(draw_unit_samples(int(bad_rows.size)), param, par, lower, upper)
         candidate_finite = finite_dataset_row_mask(X_candidates, param, par)
         good_candidates = X_candidates[candidate_finite]
         if good_candidates.size == 0:
@@ -229,7 +334,9 @@ def dataset_thermal_state(param, evaluation, base_temperature):
     flux = luminosity / semi_major_axis ** 2.0
     equivalent_a = 1.0 / flux ** 0.5
     irradiation_temperature = 394.109 / equivalent_a ** 0.5
-    if 'Tp' in evaluation:
+    if param.get('PT_profile_type') == 'parametric':
+        temperature = evaluation.get('T_surface', param['T_surface'])
+    elif 'Tp' in evaluation:
         temperature = evaluation['Tp']
     elif base_temperature is not None:
         temperature = base_temperature
@@ -279,6 +386,23 @@ def save_dataset_json(path, record):
             os.remove(tmp_path)
 
 
+def validate_dataset_settings(param, append=False):
+    """Check recorded settings before resuming or appending to an existing design."""
+    path = os.path.join(param['out_dir'], 'dataset_meta.json')
+    if os.path.isfile(path):
+        with open(path) as stream:
+            saved = json.load(stream).get('resume_settings', {})
+        _remove_legacy_rt_settings(saved)
+        if append:
+            # A new batch may change noise settings, but must share the same atmosphere model.
+            keys = ('PT_profile_type', 'gas_par_space', 'gas_fill', 'P0', 'rocky',
+                    'molar_heat_capacities', 'H2_He_ratio', *THERMAL_PARAMETERS)
+            saved = {key: saved[key] for key in keys if key in saved}
+        for key, value in saved.items():
+            if param.get(key) != value:
+                raise ValueError(f"Keep '{key}' unchanged when resuming or appending to a dataset.")
+
+
 def load_dataset_resume_design(param):
     """Restore sampled coordinates by column name, without drawing a new design."""
     out_dir = param['out_dir']
@@ -303,13 +427,7 @@ def load_dataset_resume_design(param):
     if not np.array_equal(data[:, 0], np.arange(len(data))):
         raise ValueError('Resume CSV indexes must be consecutive integers starting at zero.')
 
-    meta_path = os.path.join(out_dir, 'dataset_meta.json')
-    if os.path.isfile(meta_path):
-        with open(meta_path) as stream:
-            meta = json.load(stream)
-        for key, value in meta.get('resume_settings', {}).items():
-            if param.get(key) != value:
-                raise ValueError(f"Keep '{key}' unchanged when resuming a dataset.")
+    validate_dataset_settings(param)
 
     # Compacted rows are already complete. Memory mapping only reads array headers.
     packed_rows = 0
@@ -329,6 +447,8 @@ def load_dataset_resume_design(param):
         wavelength = np.atleast_1d(np.loadtxt(wavelength_path))
         if wavelength.shape != (packed_shape[1],) or not np.all(np.isfinite(wavelength)):
             raise ValueError('Compacted wavelength grid does not match the spectra.')
+        if uses_native_dataset_grid(param) and not np.array_equal(wavelength, param['spectrum']['wl']):
+            raise ValueError('Compacted wavelength grid differs from the requested native grid.')
     for filename, required in (
         ('dataset_errorbars.npx', has_noise),
         ('dataset_spectra_clear.npx', bool(param.get('save_clear_spectrum', False))),
@@ -380,7 +500,8 @@ def dataset_sample_complete(path, index, param):
     grid = param.get('spectrum')
     expected_wavelength = grid.get('wl') if isinstance(grid, dict) else None
     if param.get('wl_native', False):
-        expected_wavelength = None
+        if not uses_native_dataset_grid(param):
+            expected_wavelength = None
     elif expected_wavelength is not None and param.get('min_wl') is not None and param.get('max_wl') is not None:
         low = find_nearest(expected_wavelength, param['min_wl'] - 0.05)
         high = find_nearest(expected_wavelength, param['max_wl'] + 0.05)
@@ -681,8 +802,16 @@ def add_dataset_noise(param, data, sample_index, rank, sampled_values):
 
 
 class GEN_DATASET:
+    """Generate datasets from configured parameters, including log thermal inputs."""
+
     def __init__(self, par):
         self.param = copy.deepcopy(par)
+        # Decode fixed optical parameters once on our private copy. Sampled
+        # coordinates stay logarithmic until each design row is evaluated.
+        if self.param['PT_profile_type'] == 'parametric':
+            for name in ('tau_join', 'gamma'):
+                if name + '_range' not in self.param:
+                    self.param[name] = 10. ** self.param[name]
         # Preserve the configured temperature when the same instance runs again.
         self._base_temperature = copy.deepcopy(self.param.get('Tp'))
         if 'Tirr_range' in self.param:
@@ -696,6 +825,7 @@ class GEN_DATASET:
         if mixed_planet_class_enabled(self.param):
             self.param = configure_mixed_planet_class(self.param)
         self.param = pre_load_variables(self.param)
+        self.rt_tables, self.network_weights = separate_forward_tables(self.param)
         if conditional_mass_prior_enabled(self.param):
             validate_conditional_radius_range(self.param)
 
@@ -777,7 +907,7 @@ class GEN_DATASET:
             if include_planet_class:
                 print(f"Mixed planet classes enabled: Mp < {PLANET_CLASS_MASS_THRESHOLD_MJ} Mj is rocky, otherwise gaseous.")
             print("Columns mapping (index, parameter, lower, upper):\n" + "\n".join(lines))
-            X_scaled = sp.stats.qmc.scale(X, lower, upper)
+            X_scaled = scale_dataset_design(X, self.param, par, lower, upper)
             X_scaled, n_resampled_nonfinite_rows = replace_nonfinite_dataset_rows(
                 X_scaled,
                 self.param,
@@ -843,6 +973,7 @@ class GEN_DATASET:
                     )
                     if header_cols != expected_cols:
                         raise ValueError('Existing dataset.csv header does not match expected columns: ' + ','.join(header_cols))
+                    validate_dataset_settings(self.param, append=True)
 
                     # Determine max index to continue numbering
                     try:
@@ -870,6 +1001,12 @@ class GEN_DATASET:
                         start_index = max_idx + 1 if max_idx >= 0 else 0
 
                     append_mode = True
+
+                    wavelength_path = os.path.join(self.param['out_dir'], 'wavelength.dat')
+                    if uses_native_dataset_grid(self.param) and os.path.isfile(wavelength_path):
+                        existing_wl = np.atleast_1d(np.loadtxt(wavelength_path))
+                        if not np.array_equal(existing_wl, self.param['spectrum']['wl']):
+                            raise ValueError('Existing wavelength.dat differs from the requested native grid.')
 
                 had_clear = existing_dataset_has_clear_spectra(self.param['out_dir'])
                 if had_clear is not None and had_clear != bool(self.param.get('save_clear_spectrum', False)):
@@ -946,6 +1083,21 @@ class GEN_DATASET:
                 np.savetxt(csv_path, data, delimiter=',', header=header, comments='', fmt='%.17g')
 
             # Update sidecar metadata
+            resume_keys = (
+                'gas_par_space', 'gas_fill', 'PT_profile_type', 'fit_wtr_cld',
+                'fit_amm_cld', 'wtr_cld_type', 'add_noise', 'noise_model',
+                'gaussian_noise', 'curated_noise', 'save_clear_spectrum',
+                'save_derived_temperatures', 'albedo_calc', 'fp_over_fs',
+            )
+            if uses_native_dataset_grid(self.param):
+                resume_keys += ('wave_file', 'wave_range', 'physics_model', 'opac_data')
+            if self.param['PT_profile_type'] == 'parametric':
+                resume_keys += ('molar_heat_capacities', 'H2_He_ratio')
+                if not self.param.get('mixed_planet_class'):
+                    resume_keys += ('rocky',)
+                if 'P0' not in csv_param_columns and self.param['gas_par_space'] != 'partial_pressure':
+                    resume_keys += ('P0',)
+                resume_keys += tuple(key for key in THERMAL_PARAMETERS if key not in csv_param_columns)
             meta = {
                 'columns': dataset_header_columns(
                     par,
@@ -961,12 +1113,7 @@ class GEN_DATASET:
                     {'Tp': 'K', 'Tirr': 'K'}
                     if self.param.get('save_derived_temperatures', False) else {}
                 ),
-                'resume_settings': {key: self.param.get(key) for key in (
-                    'gas_par_space', 'gas_fill', 'PT_profile_type', 'fit_wtr_cld',
-                    'fit_amm_cld', 'wtr_cld_type', 'add_noise', 'noise_model',
-                    'gaussian_noise', 'curated_noise', 'save_clear_spectrum',
-                    'save_derived_temperatures', 'albedo_calc', 'fp_over_fs',
-                )},
+                'resume_settings': {key: self.param.get(key) for key in resume_keys},
                 'n_rows': int(start_index + nrows),
                 'n_cols': int(data.shape[1] - 1),
                 'mixed_planet_class': bool(self.param.get('mixed_planet_class', False)),
@@ -1058,7 +1205,7 @@ class GEN_DATASET:
                         key = DATASET_RANGE_ALIASES.get(key, key)
                         eval_map[key] = row[j]
 
-                    if self.param['fit_p0'] and gps != 'partial_pressure' and 'P0' in eval_map:
+                    if (self.param['fit_p0'] or self.param['PT_profile_type'] == 'parametric') and gps != 'partial_pressure' and 'P0' in eval_map:
                         self.param['P0'] = 10. ** eval_map['P0']
 
                     if self.param['fit_wtr_cld'] and self.param['PT_profile_type'] == 'isothermal':
@@ -1102,15 +1249,11 @@ class GEN_DATASET:
                         for mol in self.param['fit_molecules']:
                             self.param['vmr_' + mol] = (10.0 ** eval_map[mol]) / self.param['P0']
 
-                    if self.param['fit_T'] and self.param['PT_profile_type'] == 'parametric':
-                        if 'kappa_th' in eval_map:
-                            self.param['kappa_th'] = 10. ** eval_map['kappa_th']
-                        if 'gamma' in eval_map:
-                            self.param['gamma'] = 10. ** eval_map['gamma']
-                        if 'beta' in eval_map:
-                            self.param['beta'] = eval_map['beta'] + 0.0
-                        if self.param.get('fit_Tint') and 'Tint' in eval_map:
-                            self.param['Tint'] = eval_map['Tint'] + 0.0
+                    if self.param['PT_profile_type'] == 'parametric':
+                        for name in ('T_surface', 'T_join', 'tau_join', 'gamma', 'eta'):
+                            if name in eval_map:
+                                self.param[name] = (10. ** eval_map[name]
+                                                    if name in ('tau_join', 'gamma') else eval_map[name])
 
                     if 'Rp' in eval_map.keys():
                         self.param['Rp'] = eval_map['Rp'] + 0.0
@@ -1155,8 +1298,13 @@ class GEN_DATASET:
                         if row_is_gaseous:
                             self.param['rocky'] = False
                             self.param['gaseous_planet'] = True
-                            self.param['fit_p0'] = False
-                            self.param['P0'] = 10. ** 11.5
+                            if self.param['PT_profile_type'] == 'parametric':
+                                self.param['fit_p0'] = base_class_values['fit_p0']
+                                if 'P0' not in eval_map and base_class_values['P0'] is not None:
+                                    self.param['P0'] = base_class_values['P0']
+                            else:
+                                self.param['fit_p0'] = False
+                                self.param['P0'] = 10. ** 11.5
                             self.param['fit_ag'] = False
                             self.param['Ag'] = 0.0
                             if self.param['surface_albedo_parameters'] == int(3):
@@ -1196,11 +1344,10 @@ class GEN_DATASET:
                         self.param,
                         evaluation=None,
                         retrieval_mode=False,
-                        core_number=rank,
                         albedo_calc=self.param['albedo_calc'],
                         fp_over_fs=self.param['fp_over_fs'],
-                        canc_metadata=True,
                         return_clear_spectrum=save_clear,
+                        rt_tables=self.rt_tables, network_weights=self.network_weights,
                     )
                     if save_clear:
                         wl, model, clear_model = result

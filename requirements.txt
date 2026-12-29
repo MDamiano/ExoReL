@@ -8,10 +8,13 @@ spectres
 stsynphot
 synphot
 gdown
-arviz
+filelock
+arviz>=1.2,<2
 
 # Optional (not installed by default):
 # pymultinest==2.11  # requires MultiNest system libraries
 # mpi4py             # for parallel retrievals
+# nautilus-sampler   # for optimizer='nautilus'
+# h5py               # for Nautilus checkpoints (nautilus_resume)
 # torch              # for Deep Learning emulator forward modeling and retrievals
 # torchvision        # for Deep Learning emulator forward modeling and retrievals

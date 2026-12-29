@@ -16,6 +16,9 @@ from .utils.statistics import (
     waic_from_pointwise_log_likelihood_file,
 )
 from .utils.warnings_and_errors import InvalidVMRCompositionError
+from .utils.thermodynamics import (
+    coupled_temperature_profile, vapor_pressure_limit,
+)
 import re
 import shutil
 
@@ -25,6 +28,13 @@ MULTI_SOLUTION_SIGMA_THRESHOLD = 10.0
 MULTI_SOLUTION_DELTA_LOG_EVIDENCE_THRESHOLD = (
     0.5 * MULTI_SOLUTION_SIGMA_THRESHOLD ** 2
 )
+
+# Keep the pressure grid definition available for portable retrieval checkpoints.
+_PRESSURE_LOG10_PA = (0.0, 12.01, 0.01)
+
+
+def _standard_pressure_grid():
+    return 10. ** np.arange(*_PRESSURE_LOG10_PA)
 
 
 def default_parameters():
@@ -52,29 +62,32 @@ def default_parameters():
     param['gp'] = None  # Planet surface gravity [m/s^2]
     param['Tp'] = None  # Planet surface temperature [K]
     param['Tirr'] = 394.109  # Irradiation Temperature at 1 AU related to the Sun case [K]
-    param['Tint'] = 110.0  # Intrinsic (internal) Temperature [K]
+    param['T_surface'] = None  # Required temperature at bottom pressure P0 [K]
+    param['T_join'] = 200.0  # Temperature at the adiabat/radiative join [K]
+    param['tau_join'] = -4.0  # log10(thermal optical depth at join) in input files
+    param['gamma'] = -0.5228787452803376  # log10(stellar/thermal opacity ratio) in input files
+    param['eta'] = 0.1  # Intrinsic contribution to T_join**4
+    param['molar_heat_capacities'] = {}  # Optional constant overrides of species Cp(T) [J mol^-1 K^-1]
     param['phi'] = None  # Phase angle [deg]
     param['phi_err'] = None  # Phase angle error [deg]
-    param['P0'] = None  # Surface pressure [Pa]
+    param['P0'] = None  # Surface or parametric lower-boundary pressure [Pa]
     param['Ag'] = None  # Surface albedo
 
     #### [ATMOSPHERIC_PAR] ####
-    param['fhaze'] = 1e-36  # flux haze -- NOT IN USE
     param['cld_frac'] = 1.0  # cloud fraction
     param['adjust_VMR_gases'] = True  # Preserve dry-gas ratios when condensable vapor is depleted
     param['use_adaptive_grid'] = True  # Split the atmosphere altitude in the same number of layers below, within, and above the clouds
     param['n_layer'] = 100  # Number of layers of the atmosphere
     param['KE'] = 1.0  # Eddy diffusion coefficient in m2/s
-    param['opar'] = 3.0  # correct the Rossland mean opacity at low pressure
 
     #### [MODEL_PAR] ####
-    param['physics_model'] = 'radiative_transfer'  # choose between 'radiative_transfer', 'dataset', or 'AI_model'
-    param['physics_model_code_language'] = 'Python' # choose between 'C' and 'Python'
+    param['physics_model'] = 'radiative_transfer'  # choose between 'radiative_transfer', 'dataset', or 'emulator'
+    param['AI_acceleration'] = False  # whether to use the AI emulator for the clear column of the forward model (only for isothermal PT profile and without H2).
     param['opac_data'] = '2k'  # spectral resolution of the opacities
     param['opac_dir'] = None  # directory containing the opacities (this folder will have subdirectories for different spectral resolutions)
     param['use_float32'] = True  # whether or not to use float32 or float64 for the opacities precision
     param['gaseous_planet'] = False  # whether the planet is gaseous or rocky. If False, the surface pressure and albedo will be included in the model and can be fit during retrieval
-    param['P_standard'] = 10. ** np.arange(0.0, 12.01, step=0.01)  # standard pressure grid in Pa
+    param['P_standard'] = _standard_pressure_grid()  # Pa
     param['fit_p0'] = False  # whether to fit the surface parameter during retrieval
     param['fit_ag'] = False  # whether to fit the surface albedo during retrieval
     param['surface_albedo_parameters'] = 1  # how many different surface albedo to fit if 'param['fit_ag']' is True (choose between 1, 3, 5)
@@ -106,13 +119,14 @@ def default_parameters():
     param['fp_over_fs'] = False  # whether the model return the contrast ratio spectrum as output
     param['flat_albedo'] = False  # whether to use a flat albedo model for the planet
     param['flat_albedo_value'] = None  # which value to use for the flat albedo calculation [0.0, 1.0]
-    param['hazes'] = False  # whether to include and fit hazes during the retrieval
 
     #### [MISC_PAR] ####
     param['output_directory'] = None  # name of the output directory where all the results will be stored. If None, the output will be stored in the working directory
     param['file_output_name'] = None  # name of the output file for the spectrum and posterior distribution. If None, the output file will be named "spectrum.dat"
     param['obs_numb'] = None  # Number of observations to be taken into account during retrieval
-    param['optimizer'] = None  # Which optimizer to use during retrieval. 'multinest' is the only possibility currently
+    param['reference_spec'] = None  # Spectrum key whose baseline stays fixed
+    param['offset_to_fit'] = []  # Spectrum keys with positive offsets added to their data
+    param['optimizer'] = None  # Which optimizer to use during retrieval: 'multinest' or 'nautilus'
     param['gen_dataset_mode'] = False
     param['resume_dataset'] = False  # Reuse dataset.csv and generate only unfinished samples
     param['save_clear_spectrum'] = False  # Save noiseless clear spectra alongside dataset outputs
@@ -124,9 +138,16 @@ def default_parameters():
     param['multimodal'] = True
     param['max_modes'] = 100
     param['ev_tolerance'] = 0.5
-    param['nlive_p'] = 2000
+    param['nlive_p'] = 2000  # Number of live points (also used by Nautilus)
     param['multinest_resume'] = True
     param['multinest_verbose'] = False
+
+    #### [NAUTILUS_PAR] ####
+    param['n_cpus'] = 12  # Local Nautilus processes. Multi-rank MPI runs use the communicator size.
+    param['nautilus_f_live'] = 0.01  # Maximum live-set evidence fraction before stopping
+    param['nautilus_n_eff'] = 10000  # Minimum effective posterior sample size
+    param['nautilus_resume'] = True  # Checkpoint to and resume from <name>_checkpoint.hdf5 (requires h5py)
+    param['nautilus_verbose'] = False
 
     #### [Plotting_Options_PAR] ####
     param['wl_native'] = False  # use the opacity wl grid for the output
@@ -196,6 +217,19 @@ def default_parameters():
     return param
 
 
+def _remove_legacy_rt_settings(settings):
+    """Read older Python configurations without silently switching solvers."""
+    if settings.pop('hazes', False):
+        raise ValueError('Haze modeling is unsupported. Remove "hazes" to run without haze.')
+    language = settings.pop('physics_model_code_language', 'Python')
+    if settings.get('physics_model', 'radiative_transfer') == 'radiative_transfer' and language != 'Python':
+        raise ValueError('Only Python radiative transfer is available. Remove '
+                         'physics_model_code_language to use it.')
+    for key in ('Tint', 'fhaze', 'opar', 'core_number', 'canc_metadata',
+                'wl_C_grid', 'start_c_wl_grid', 'stop_c_wl_grid'):
+        settings.pop(key, None)
+
+
 def read_parfile(param, parfile=None):
     cwd = os.getcwd()
     if parfile is None:
@@ -208,6 +242,9 @@ def read_parfile(param, parfile=None):
 
     with open(parfile_path, 'r') as f:
         paramdata = json.load(f)
+    _remove_legacy_rt_settings(paramdata)
+    if paramdata.get('physics_model') == 'emulator':
+        paramdata.setdefault('wtr_cld_type', 'mixed')
     for key, value in paramdata.items():
         param[key] = value
     del paramdata
@@ -233,7 +270,41 @@ def copy_parfile_to_output(param):
     return destination
 
 
+def validate_spectrum_offsets(param):
+    offsets = param.get('offset_to_fit', [])
+    reference = param.get('reference_spec')
+    if not isinstance(offsets, list) or any(not isinstance(key, str) for key in offsets):
+        raise ValueError('offset_to_fit must be a list of spectrum keys, e.g. ["spectrum1"].')
+    if not offsets and reference is None:
+        return
+    count = param.get('obs_numb')
+    if isinstance(count, bool) or not isinstance(count, int) or count < 2:
+        raise ValueError('Spectrum offsets require integer obs_numb >= 2.')
+    keys = {f'spectrum{i}' for i in range(count)}
+    if not isinstance(reference, str) or reference not in keys:
+        raise ValueError('reference_spec must name a spectrum within obs_numb, e.g. "spectrum0".')
+    if reference in offsets:
+        raise ValueError('reference_spec must not appear in offset_to_fit; its baseline is fixed.')
+    if len(set(offsets)) != len(offsets) or any(key not in keys for key in offsets):
+        raise ValueError('offset_to_fit must contain unique spectrum keys within obs_numb.')
+    missing = [f'spectrum{i}' for i in range(count)
+               if not isinstance(param.get(f'spectrum{i}'), str) or not param[f'spectrum{i}'].strip()]
+    if missing:
+        raise ValueError('Define all spectra from spectrum0 through spectrum'
+                         f'{count - 1}; missing file paths: {", ".join(missing)}.')
+    bounds = param.get('offset_range', [-12.0, -3.0])
+    if (not isinstance(bounds, list) or len(bounds) != 2
+            or any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in bounds)
+            or not np.isfinite(bounds).all() or bounds[0] >= bounds[1]):
+        raise ValueError('offset_range must contain two finite increasing log10 bounds.')
+    with np.errstate(over='ignore', under='ignore'):
+        linear_bounds = np.power(10.0, bounds)
+    if not np.isfinite(linear_bounds).all() or np.any(linear_bounds <= 0.0):
+        raise ValueError('offset_range must produce finite, positive offsets in linear space.')
+
+
 def setup_param_dict(param):
+    validate_spectrum_offsets(param)
     if param['obs_numb'] is not None:
         param['obs_numb'] = int(param['obs_numb'])
 
@@ -245,8 +316,9 @@ def setup_param_dict(param):
 
     if param['gaseous_planet']:
         param['rocky'] = False
-        param['fit_p0'] = False
-        param['P0'] = 10 ** 11.5
+        if param['PT_profile_type'] != 'parametric':
+            param['fit_p0'] = False
+            param['P0'] = 10 ** 11.5
         param['fit_ag'] = False
         param['Ag'] = 0.0
         param['gas_par_space'] = 'vmr'
@@ -273,8 +345,8 @@ def setup_param_dict(param):
     elif 'pp_range' in param.keys():
         param['gas_par_space'] = 'partial_pressure'
 
-    if param['rocky'] and not param['fit_p0'] and param['P0'] is None and param['gas_par_space'] != 'partial_pressure':
-        raise ValueError("Surface pressure (P0) needs to be specified since it is not a free parameter.")
+    if (param['rocky'] or param['PT_profile_type'] == 'parametric') and not param['fit_p0'] and param['P0'] is None and param['gas_par_space'] != 'partial_pressure':
+        raise ValueError("Surface/lower-boundary pressure (P0) needs to be specified since it is not a free parameter.")
 
     if param['gas_par_space'] == 'partial_pressure' and param['fit_p0']:
         param['fit_p0'] = False
@@ -322,6 +394,11 @@ def setup_param_dict(param):
     if param['optimizer'] == 'multinest':
         param['nlive_p'] = int(param['nlive_p'])
         param['max_modes'] = int(param['max_modes'])
+    elif param['optimizer'] == 'nautilus':
+        for key in ('nlive_p', 'n_cpus', 'nautilus_n_eff'):
+            param[key] = int(param[key])
+        if param['n_cpus'] < 1:
+            raise ValueError("'n_cpus' must be a positive integer.")
     elif param['optimizer'] == 'sobol' or param['optimizer'] == 'random':
         param['n_spectra'] = int(param['n_spectra'])
     else:
@@ -364,8 +441,10 @@ def par_and_calc(param):
                 t1 = ((param['Rs'] * const.R_sun.value) / (2. * param['major-a'] * const.au.value)) ** 0.5
                 param['Tp'] = t1 * ((1 - 0.3) ** 0.25) * param['Ts']
         elif param['PT_profile_type'] == 'parametric':
-            param['kappa_th'] = 10. ** param['kappa_th']
-            param['gamma'] = 10. ** param['gamma']
+            if param.get('T_surface') is None and 'T_surface_range' not in param:
+                raise ValueError("parametric profiles require T_surface, T_join, tau_join, gamma, eta")
+            for name in ('tau_join', 'gamma'):
+                param[name] = 10. ** param[name]
         else:
             PT_prof = np.genfromtxt(param['PT_profile_type'])
             param['Pp'] = PT_prof[:,0] + 0.0
@@ -408,6 +487,25 @@ def calc_mean_mol_mass(param):
                 param['mean_mol_weight'][i] += (param['vmr_' + param['gas_fill']][i] * param['mm'][param['gas_fill']]) + (param['vmr_He'][i] * param['mm']['He'])
 
     return param
+
+
+def uses_native_dataset_grid(param):
+    return param.get('gen_dataset_mode', False) and param.get('wave_file') == 'native'
+
+
+def _set_native_dataset_grid(wavelength_um, param):
+    """Record the selected native wavelengths and return their slice bounds."""
+    start = np.searchsorted(wavelength_um, param['min_wl'])
+    stop = np.searchsorted(wavelength_um, param['max_wl'], side='right')
+    if start == stop:
+        raise ValueError("wave_range contains no native radiative-transfer wavelength samples.")
+    param['wl_native'] = True
+    param['spectrum'] = {'wl': wavelength_um[start:stop], 'bins': False}
+    if not (param['albedo_calc'] or param['fp_over_fs']):
+        # Planet flux uses the stellar flux integrated over each native pixel.
+        edges = _spectres_bin_edges(wavelength_um)
+        param['spectrum'].update(wl_low=edges[start:stop], wl_high=edges[start + 1:stop + 1])
+    return start, stop
 
 
 def load_input_spectrum(param):
@@ -463,6 +561,17 @@ def load_input_spectrum(param):
         except KeyError:
             print('An input spectrum is required, in the parameter file, use the "spectrum" keyword followed by the path of the file')
             sys.exit()
+    elif uses_native_dataset_grid(param):
+        limits = np.asarray(param.get('wave_range'))
+        if (limits.shape != (2,) or limits.dtype.kind not in 'iuf' or not np.isfinite(limits).all()
+                or not 0 < limits[0] < limits[1]):
+            raise ValueError('wave_file="native" requires wave_range=[min, max] in microns '
+                             'with finite values and 0 < min < max.')
+        param['min_wl'], param['max_wl'] = map(float, limits)
+        param['spectrum'] = {'bins': False}
+    elif param['physics_model'] == 'emulator' and (param.get('wave_file') == 'native' or param.get('wl_native')):
+        param['wl_native'] = True
+        param['spectrum'] = {'bins': False}
     else:
         try:
             spectrum = np.loadtxt(param['pkg_dir'] + 'forward_mod/Data/wl_bins/' + param['wave_file'] + '.dat')
@@ -492,21 +601,12 @@ def load_input_spectrum(param):
             param['min_wl'] = min(param['spectrum']['wl'])
             param['max_wl'] = max(param['spectrum']['wl'])
 
-    if param['physics_model'] == 'radiative_transfer' and param['physics_model_code_language'] == 'C':
-        param['wl_C_grid'] = (10. ** np.linspace(np.log10(1e-7), np.log10(2e-4), 16000)) * 1e6
-        param['start_c_wl_grid'] = find_nearest(param['wl_C_grid'], param['min_wl']) - 35
-        param['stop_c_wl_grid'] = find_nearest(param['wl_C_grid'], param['max_wl']) + 35
     return param
 
 
 def find_nearest(array, value):
     idx = np.nanargmin(np.absolute(array - value))
     return idx
-
-
-def alphabet():
-    alfalecter = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'x', 'y', 'w', 'z']
-    return alfalecter[random.randint(0, len(alfalecter)-1)]
 
 
 def particlesizef(g, T, P, M, MM, KE, deltaP):
@@ -578,55 +678,6 @@ def particlesizef(g, T, P, M, MM, KE, deltaP):
 
 
 def cloud_pos(param, condensed_gas='H2O'):
-    def waterpressure(t):
-        # Saturation Vapor Pressure of Water
-        # t in K
-        # p in Pascal
-
-        try:
-            p = np.empty((len(t)))
-        except TypeError:
-            t = np.array([t])
-            p = np.empty(len(t))
-
-        for i in range(0, len(t)):
-            if t[i] < 273.16:
-                # Formulation from Murphy & Koop(2005)
-                p[i] = np.exp(9.550426 - (5723.265 / t[i]) + (3.53068 * np.log(t[i])) - (0.00728332 * t[i]))
-            elif t[i] < 373.15:
-                # Formulation from Seinfeld & Pandis(2006)
-                a = 1 - (373.15 / t[i])
-                p[i] = 101325. * np.exp((13.3185 * a) - (1.97 * (a ** 2.)) - (0.6445 * (a ** 3.)) - (0.1229 * (a ** 4.)))
-            elif t[i] < 647.09:
-                p[i] = (10. ** (8.14019 - (1810.94 / (244.485 + t[i] - 273.15)))) * 133.322387415
-            else:
-                p[i] = np.nan
-        return p
-
-    def ammoniapressure(t):
-        # Saturation Vapor Pressure of Ammonia
-        # tl in K
-        # psat in Pascal
-        # Lodders, K., Fegley Jr., B., 1998. The Planetary Scientist?s Companion. Oxford Univ. Press, 371 pp.
-        
-        tl_array = np.asarray(t, dtype=float)
-        tl_flat = tl_array.reshape(-1)
-        psat_flat = np.full_like(tl_flat, np.nan, dtype=float)
-
-        solid = tl_flat < 195.4
-        if solid.any():
-            psat_flat[solid] = 10.0 ** (6.9 - 1588.0 / tl_flat[solid]) * 1.0e5
-
-        liquid = (tl_flat >= 195.4) & (tl_flat < 300.0)
-        if liquid.any():
-            psat_flat[liquid] = 10.0 ** (5.201 - 1248.0 / tl_flat[liquid]) * 1.0e5
-
-        # Ackerman & Marley
-        # psat(i)=exp(10.53-2161/tl(i)-86596/tl(i)/tl(i))*1E+5;
-
-        psat = psat_flat.reshape(tl_array.shape)
-        return psat.item() if psat.shape == () else psat
-
     if condensed_gas == 'H2O':
         short_name = 'wtr'
         initial_letter = 'w'
@@ -638,10 +689,10 @@ def cloud_pos(param, condensed_gas='H2O'):
         if param['PT_profile_type'] == 'parametric':
             P = param['P']
 
-            if short_name == 'wtr':
-                psat = waterpressure(param['T'])
-            elif short_name == 'amm':
-                psat = ammoniapressure(param['T'])
+            # Hot layers have no condensation cap. Phase laws are evaluated
+            # only below each species' critical point; depletion from lower
+            # cold traps still persists through a warm upper inversion.
+            psat = vapor_pressure_limit(param['T'], condensed_gas)
             base_profile = np.asarray(param['vmr_' + condensed_gas], dtype=float)
             if base_profile.ndim == 0:
                 base_profile = np.full(len(P), float(base_profile))
@@ -784,16 +835,16 @@ def adjust_VMR(param, all_gases=True, condensed_gas='H2O'):
 def temp_profile(param):
     """
     Calculates temperature-pressure profile.
-    Can be isothermal or based on Guillot (2010). 
+    Can be isothermal or a water-coupled adiabat joined to a normalized Guillot radiative branch.
     Paper ref DOI: 10.1051/0004-6361/200913396
     Paper ref link: https://www.aanda.org/articles/aa/pdf/2010/12/aa13396-09.pdf
 
     Parameters
     ----------
     param : dict
-        dictionary of settings. Must include pressure grid, PT_profile_type 
-        (isothermal, parametric, or a filepath), and (if parametric) the 
-        variables for parameterization
+        Prepared settings with pressure grid P and PT_profile_type. Isothermal
+        profiles require Tp. Parametric profiles require T_surface, T_join,
+        linear tau_join and gamma, eta, P0, and the undepleted gas composition.
 
     Returns
     -------
@@ -826,46 +877,7 @@ def temp_profile(param):
             raise TypeError("'Tp' must be a finite scalar.") from exc
         T = np.full(P.shape, Tp_val, dtype=float)
     else:
-        required = ('kappa_th', 'gamma', 'beta', 'Tint', 'Ts', 'Rs', 'major-a', 'gp')
-        missing = [key for key in required if param.get(key) is None]
-        if missing:
-            raise ValueError(
-                "Missing parameter(s) required for a parametric PT profile: "
-                + ", ".join(missing)
-            )
-
-        try:
-            kappa_th = float(param['kappa_th'])
-            gamma = float(param['gamma'])
-            beta = float(param['beta'])
-            Tint = float(param['Tint'])
-            Ts = float(param['Ts'])
-            Rs = float(param['Rs'])
-            major_a = float(param['major-a'])
-            gp = float(param['gp'])
-        except (TypeError, ValueError) as exc:
-            raise TypeError("Parametric PT profile parameters must be scalar numbers.") from exc
-
-        if kappa_th <= 0.0:
-            raise ValueError("'kappa_th' must be positive for a parametric PT profile.")
-        if gamma <= 0.0:
-            raise ValueError("'gamma' must be positive for a parametric PT profile.")
-        if gp <= 0.0:
-            raise ValueError("'gp' must be positive for a parametric PT profile.")
-        if major_a <= 0.0:
-            raise ValueError("'major-a' must be positive for a parametric PT profile.")
-        if Tint < 0.0:
-            raise ValueError("'Tint' must be non-negative for a parametric PT profile.")
-
-        tau = P * kappa_th / gp
-        E2 = sp.special.expn(2, gamma * tau)
-        m_gamma = (
-            1.0
-            + (1.0 / gamma) * (1 + (0.5 * gamma * tau - 1) * np.exp(-gamma * tau))
-            + gamma * (1 - 0.5 * tau**2) * E2
-        )
-        Teq = beta * Ts * np.sqrt(Rs * const.R_sun.value / (2 * major_a * const.au.value))
-        T = (0.75 * Tint**4 * (2 / 3 + tau) + 0.5 * Teq**4 * m_gamma) ** 0.25
+        T = coupled_temperature_profile(param)
     return T
 
 
@@ -880,16 +892,26 @@ def ozone_earth_mask(param):
 
 
 def ranges(param):
+    if param.get('offset_to_fit'):
+        param.setdefault('offset_range', [-12.0, -3.0])
+
+    def gas_range(key, bounds):
+        if param['PT_profile_type'] == 'parametric':
+            param.setdefault(key, bounds)
+        else:
+            # Preserve the established isothermal range initialization.
+            param[key] = bounds
+
     if param['fit_p0'] and param['gas_par_space'] != 'partial_pressure':
-        param['p0_range'] = [4.5, 8.0]             # Surface pressure
+        gas_range('p0_range', [4.5, 8.0])  # Surface/lower-boundary pressure
 
     for mol in param['fit_molecules']:
         if (param['gas_par_space'] == 'centered_log_ratio' or param['gas_par_space'] == 'clr') and not param['mod_prior']:
-            param['clr' + mol + '_range'] = [-25.0, 25.0]  # centered-log-ratio ranges
+            gas_range('clr' + mol + '_range', [-25.0, 25.0])  # centered-log-ratio ranges
         elif param['gas_par_space'] == 'volume_mixing_ratio' or param['gas_par_space'] == 'vmr':
-            param['vmr' + mol + '_range'] = [-12.0, 0.0]  # volume mixing ratio ranges
+            gas_range('vmr' + mol + '_range', [-12.0, 0.0])  # volume mixing ratio ranges
         elif param['gas_par_space'] == 'partial_pressure':
-            param['pp' + mol + '_range'] = [-7.0, 7.0]  # partial pressure ranges
+            gas_range('pp' + mol + '_range', [-7.0, 7.0])  # partial pressure ranges
 
     if param['fit_ag']:
         if param['surface_albedo_parameters'] == int(1):
@@ -907,12 +929,17 @@ def ranges(param):
     if param['fit_T']:
         if param['PT_profile_type'] == 'isothermal':
             param['tp_range'] = [0.0, 700.0]            # Atmospheric equilibrium temperature
+            if param['physics_model'] == 'emulator':
+                param['tp_range'] = [100.0, 550.0]         # Atmospheric equilibrium temperature
         elif param['PT_profile_type'] == 'parametric':
-            param['kappa_th_range'] = [-10., 1.]         # thermal radiation opacity
-            param['gamma_range'] = [-10., 10.]            # ratio visible opacity : thermal opacity
-            param['beta_range'] = [0., 2.]             # scaling factor for equilibrium temperature (albedo)
-            if param['fit_Tint']:
-                param['Tint_range'] = [0., 300.]       # internal temperature
+            for key, bounds in {
+                'T_surface_range': [200., 2000.],
+                'T_join_range': [110.1, 500.],
+                'tau_join_range': [-4., 2.],  # log10
+                'gamma_range': [-2., 2.],  # log10
+                'eta_range': [0., 1.],
+            }.items():
+                param.setdefault(key, bounds)
 
     if not param['rocky']:
         if param['fit_Rp']: 
@@ -964,7 +991,7 @@ def ranges(param):
         pass
 
     if param['fit_cld_frac']:
-        param['cld_frac_range'] = [-3.0, 0.0]
+        param['cld_frac_range'] = [0.0, 1.0]
 
     if param['fit_wtr_cld'] and param['PT_profile_type'] == 'isothermal':
         param['ptopw_range'] = [2.0, 7.0]       # Top pressure H2O
@@ -1078,11 +1105,11 @@ def adjust_ranges_from_dataset(param):
 
     if param['fit_p0'] and param['gas_par_space'] != 'partial_pressure':
         require_and_set('p0_range')
-    if param['fit_wtr_cld']:
+    if param['fit_wtr_cld'] and param['PT_profile_type'] == 'isothermal':
         require_and_set('ptopw_range')
         require_and_set('dcldw_range')
         require_and_set('crh2o_range')
-    if param['fit_amm_cld']:
+    if param['fit_amm_cld'] and param['PT_profile_type'] == 'isothermal':
         require_and_set('ptopa_range')
         require_and_set('dclda_range')
         require_and_set('crnh3_range')
@@ -1100,7 +1127,11 @@ def adjust_ranges_from_dataset(param):
             require_and_set('ag_x1_range')
             require_and_set('ag_x2_range')
     if param['fit_T']:
-        require_and_set('tp_range')
+        if param['PT_profile_type'] == 'parametric':
+            for name in ('T_surface', 'T_join', 'tau_join', 'gamma', 'eta'):
+                require_and_set(name + '_range')
+        else:
+            require_and_set('tp_range')
     if param['fit_cld_frac']:
         require_and_set('cld_frac_range')
     if param['fit_g']:
@@ -1297,7 +1328,7 @@ def _opacity_resolving_power(param):
 
     wavelength = param.get('opacw')
     if wavelength is None:
-        return None
+        return param.get('opacity_resolving_power')
     wavelength = np.asarray(wavelength, dtype=float).reshape(-1)
     wavelength = wavelength[np.isfinite(wavelength) & (wavelength > 0.0)]
     if wavelength.size < 2:
@@ -1610,6 +1641,55 @@ def _interpolate_svo_stellar_spectra(models, SourceSpectrum, Empirical1D, u):
     return interpolated_spectrum, source_models
 
 
+def check_bins_cover_native_grid(native_wl, wl_bins, n_obs=None):
+    """Raise if an observation bin contains no native model wavelength.
+
+    ``custom_spectral_binning`` averages the native samples strictly inside each
+    bin, so an empty bin would make every model, and thus the likelihood, NaN.
+    """
+    native_wl = np.asarray(native_wl, dtype=float)
+    first = np.searchsorted(native_wl, wl_bins[:, 0], side='right')
+    stop = np.searchsorted(native_wl, wl_bins[:, 1])
+    empty = np.flatnonzero(first >= stop)
+    if empty.size == 0:
+        return
+    index = int(empty[0])
+    low, high = wl_bins[index]
+    below = native_wl[first[index] - 1] if first[index] > 0 else None
+    above = native_wl[stop[index]] if stop[index] < len(native_wl) else None
+    nearest = ', '.join(f'{value:.6f}' for value in (below, above) if value is not None)
+    source = '' if n_obs is None else f'Observation {n_obs}, '
+    raise ValueError(
+        f'{source}bin {index} ({low:.6f}-{high:.6f} micron) contains no native model wavelength '
+        f'(nearest native samples: {nearest} micron); {empty.size} bin(s) affected. '
+        'Widen or merge these bins.'
+    )
+
+
+def check_grid_within_native_range(native_wl, wl, n_obs=None):
+    """Raise if an unbinned observation grid extends beyond the native model grid.
+
+    SpectRes infers bin edges halfway between wavelengths, and with
+    ``fill=False`` it sets every bin not fully covered by the native grid to 0.
+    That model is finite, so the fit would silently use zeros there.
+    """
+    native_edges = _spectres_bin_edges(native_wl)
+    edges = _spectres_bin_edges(wl)
+    outside = []
+    if edges[0] < native_edges[0]:
+        outside.append(f'{edges[0]:.6f}-{native_edges[0]:.6f}')
+    if edges[-1] > native_edges[-1]:
+        outside.append(f'{native_edges[-1]:.6f}-{edges[-1]:.6f}')
+    if outside:
+        source = '' if n_obs is None else f'Observation {n_obs}: '
+        raise ValueError(
+            f'{source}the observed wavelengths need model coverage over '
+            f'{edges[0]:.6f}-{edges[-1]:.6f} micron (bin edges halfway between points), but the '
+            f'native model grid spans {native_edges[0]:.6f}-{native_edges[-1]:.6f} micron. '
+            f"Uncovered: {' and '.join(outside)} micron. Trim the observation or extend the model grid."
+        )
+
+
 def model_finalizzation(param, alb_wl, alb, planet_albedo=False, fp_over_fs=False, n_obs=None):
     if not param['wl_native']:
         if param['obs_numb'] is not None:
@@ -1620,8 +1700,10 @@ def model_finalizzation(param, alb_wl, alb, planet_albedo=False, fp_over_fs=Fals
 
         if param['spectrum']['bins']:
             wl_bins = np.column_stack((observation['wl_low'], observation['wl_high']))
+            check_bins_cover_native_grid(alb_wl, wl_bins, n_obs=n_obs)
             albedo = custom_spectral_binning(wl_bins, alb_wl, alb, bins=True)
         else:
+            check_grid_within_native_range(alb_wl, wl, n_obs=n_obs)
             albedo = spectres(wl, alb_wl, alb, fill=False)
 
         wl_i = find_nearest(wl, param['min_wl'] - 0.05)
@@ -1767,7 +1849,7 @@ def _build_stellar_source_spectrum(param):
     return stellar_spectrum, model_metadata
 
 
-def _prepare_python_stellar_irradiance(param):
+def _prepare_python_stellar_irradiance(param, rt_tables=None):
     """Evaluate and dilute the selected stellar flux density on the opacity grid."""
     try:
         from astropy import units as u
@@ -1777,13 +1859,14 @@ def _prepare_python_stellar_irradiance(param):
             "requirements and retry."
         ) from exc
 
-    if 'opacw' not in param:
+    tables = param if rt_tables is None else rt_tables
+    if 'opacw' not in tables:
         raise RuntimeError('The opacity wavelength grid must be loaded before stellar irradiance.')
     if param.get('Rs') is None or param.get('major-a') is None:
         raise ValueError('Rs and major-a are required to dilute stellar flux to the planet.')
 
     target_dtype = np.float32 if param.get('use_float32', False) else np.float64
-    wavelength_nm = np.asarray(param['opacw'], dtype=np.float64).reshape(-1) * 1.0e9
+    wavelength_nm = np.asarray(tables['opacw'], dtype=np.float64).reshape(-1) * 1.0e9
     wavelength_micron = wavelength_nm * 1.0e-3
     model_signature = _stellar_model_signature(param)
     existing_irradiance = param.get('stellar_irradiance')
@@ -1946,7 +2029,25 @@ def take_star_spectrum(param, plot=False):
 
 
 def pre_load_variables(param):
-    if param['physics_model_code_language'] == 'Python':
+    """Load run data in the legacy layout for extraction by separate_forward_tables()."""
+    emulator = param.get('physics_model') == 'emulator'
+    if emulator or param.get('AI_acceleration'):
+        from . import setup_emulator_networks
+        setup_emulator_networks()
+    if emulator:
+        from .forward_mod.AI_emulator import load_cloudy_network
+        network = load_cloudy_network()
+        param['AI_weights'] = network
+        if uses_native_dataset_grid(param):
+            _set_native_dataset_grid(network.wavelength, param)
+        elif param.get('wl_native') and not param.get('ret_mode'):
+            param['spectrum'] = {'wl': network.wavelength, 'bins': False}
+            param['min_wl'], param['max_wl'] = network.wavelength[[0, -1]]
+    elif param.get('AI_acceleration'):
+        from .forward_mod.AI_emulator import load_weights
+        param['AI_weights'] = load_weights()
+
+    if not emulator:
         zone_data = np.genfromtxt(param['pkg_dir'] + 'forward_mod/Data/zone_Earth_Full.dat', dtype=str, skip_header=1)
         if zone_data.ndim == 1 and zone_data.size:
             zone_data = zone_data.reshape(1, -1)
@@ -1956,8 +2057,6 @@ def pre_load_variables(param):
         param = load_cross(param)
         param = _prepare_python_stellar_irradiance(param)
         param = load_cia(param)
-        param['aer_h2so4'] = np.loadtxt(param['pkg_dir'] + 'forward_mod/Data/H2SO4AER_CrossM_01.dat')
-        param['aer_s8'] = np.loadtxt(param['pkg_dir'] + 'forward_mod/Data/S8AER_CrossM_01.dat')
 
     if param['rocky']:
     # Mass-Radius diagram
@@ -1972,6 +2071,9 @@ def pre_load_variables(param):
                 param['M-R_H2O'] = interp1d(M_R_H2O[:, 1], M_R_H2O[:, 0])
             else:
                 pass
+    if emulator:
+        return param
+
     #  Load Mie Calculation Results
     fldr_cld_fl = 'forward_mod/cloud_files/'
     if param['fit_wtr_cld']:
@@ -2018,6 +2120,20 @@ def pre_load_variables(param):
         param['NH3_g'] = data[:, 1:]
 
     return param
+
+
+def separate_forward_tables(param):
+    """Transfer ownership of preloaded lookup tables out of the run parameters."""
+    keys = {'opact', 'opacp', 'opacw', 'cia', 'photolysis_tables', 'reaction_tables',
+            'species_data', 'species_by_num', 'zone_data', 'H2OL_r', 'NH3_r'}
+    molecules = set(param.get('supported_molecules', ())) | set(param.get('fit_molecules', ()))
+    if param.get('gas_fill'):
+        molecules.add(param['gas_fill'])
+    keys.update('opac' + mol.lower() for mol in molecules)
+    for field in ('c', 'a', 'g'):
+        keys.update((f'NH3_{field}', f'H2OL_{field}', f'H2OL_{field}_ice', f'H2OL_{field}_liquid'))
+    rt_tables = {key: param.pop(key) for key in keys if key in param}
+    return rt_tables, param.pop('AI_weights', None)
 
 
 def load_reactions(param):
@@ -2299,8 +2415,13 @@ def load_cross(param):
             if param['use_float32']:
                 param['opac' + mol.lower()] = np.array(param['opac' + mol.lower()], dtype=np.float32)
 
-    strt = find_nearest(param['opacw'][0] * 1e6, param['min_wl'] - 0.05) - 20
-    end = find_nearest(param['opacw'][0] * 1e6, param['max_wl'] + 0.05) + 20
+    if uses_native_dataset_grid(param):
+        # Match the RT solver's meters-to-nm-to-microns conversion exactly.
+        wl = np.asarray(param['opacw'][0], dtype=float) * 1e9 * 1e-3
+        strt, end = _set_native_dataset_grid(wl, param)
+    else:
+        strt = find_nearest(param['opacw'][0] * 1e6, param['min_wl'] - 0.05) - 20
+        end = find_nearest(param['opacw'][0] * 1e6, param['max_wl'] + 0.05) + 20
     param['opacw'] = (param['opacw'][0][strt:end]).reshape(1, -1)
 
     if not param['fit_T'] and param['PT_profile_type'] == 'isothermal':
@@ -2383,13 +2504,9 @@ def retrieval_par_and_npar(param):
         if param['PT_profile_type'] == 'isothermal':
             parameters.append("T$_p$")
         elif param['PT_profile_type'] == 'parametric':
-            parameters.append(r"$\kappa_{th}$")
-            parameters.append(r"$\gamma$")
-            parameters.append("$\beta$")
-            if param['fit_Tint']:
-                parameters.append("T$_{int}$")
+            parameters.extend(["T$_{surface}$", "T$_{join}$", r"$\tau_{join}$", r"$\gamma$", r"$\eta$"])
     if param['fit_cld_frac']:
-        parameters.append("Log(cld frac)")
+        parameters.append("Cloud fraction")
     if param['fit_g']:
         parameters.append("Log(g)")
     if param['fit_Mp']:
@@ -2405,10 +2522,11 @@ def retrieval_par_and_npar(param):
             for obs in range(0, param['obs_numb']):
                 parameters.append(r"$\phi_" + str(obs) + "$")
 
+    parameters.extend(f'Log(offset {key})' for key in param.get('offset_to_fit', []))
     return parameters, len(parameters)
 
 
-def write_stats_summary_files(param, prefix, multinest_stats, n_fitted_parameters):
+def write_stats_summary_files(param, prefix, multinest_stats, n_fitted_parameters, *, use_samples=False):
     def _summary_mode_indices(multinest_stats, filter_multi_solutions):
         modes = multinest_stats.get('modes', [])
         if len(modes) == 0:
@@ -2493,70 +2611,46 @@ def write_stats_summary_files(param, prefix, multinest_stats, n_fitted_parameter
         if single_mode_lnl_hat is not None:
             mode_lnl_hat = [single_mode_lnl_hat]
 
+    def _mode_chain(mode_idx):
+        # A single solution is described by the global chain; per-mode chains
+        # exist only for multimodal results and may be left over from earlier runs.
+        return prefix + (f'solution{mode_idx}.txt' if len(modes) > 1 else '.txt')
+
     summary_data = {'solutions': {}}
     txt_lines = []
 
-    for mode_pos, mode_idx in enumerate(mode_indices):
+    for mode_idx in mode_indices:
         mode = modes[mode_idx]
 
         lnl_hat = None
         if mode_idx < len(mode_lnl_hat):
             lnl_hat = mode_lnl_hat[mode_idx]
         if lnl_hat is None:
-            lnl_hat = maximum_log_likelihood_from_chain_file(
-                prefix + f'solution{mode_idx}.txt'
-            )
+            lnl_hat = maximum_log_likelihood_from_chain_file(_mode_chain(mode_idx))
         if lnl_hat is None:
             lnl_hat = mode.get('maximum log-likelihood')
         if lnl_hat is not None:
             lnl_hat = float(lnl_hat)
 
-        waic_value = waic_from_pointwise_log_likelihood_file(
-            param['out_dir'] + f'loglike_per_datapoint_sol{mode_idx}.dat',
-            n_expected_points=n_data_points,
-        )
-        if waic_value is None and param.get('filter_multi_solutions', False):
+        waic_value = None
+        if use_samples:
             waic_value = waic_from_pointwise_log_likelihood_file(
-                param['out_dir'] + f'loglike_per_datapoint_sol{mode_pos}.dat',
+                param['out_dir'] + f'loglike_per_datapoint_sol{mode_idx}.dat',
                 n_expected_points=n_data_points,
             )
-        if waic_value is None:
-            waic_value = np.nan
 
-        bpics_value = bpics_from_chain_file(
-            prefix + f'solution{mode_idx}.txt',
-            n_fit,
-        )
-        if bpics_value is None and len(modes) == 1:
-            bpics_value = bpics_from_chain_file(prefix + '.txt', n_fit)
+        bpics_value = bpics_from_chain_file(_mode_chain(mode_idx), n_fit)
         if bpics_value is None:
             bpics_value = np.nan
 
-        dic_value = dic_from_chain_file(
-            prefix + f'solution{mode_idx}.txt'
-        )
-        if dic_value is None and len(modes) == 1:
-            dic_value = dic_from_chain_file(prefix + '.txt')
+        dic_value = dic_from_chain_file(_mode_chain(mode_idx))
         if dic_value is None:
             dic_value = np.nan
 
-        chi_square_value = chi_square_from_best_fit_file(
-            param,
-            param['out_dir'] + f'Best_fit_sol{mode_idx}.dat',
-            custom_spectral_binning,
-        )
-        if chi_square_value is None and param.get('filter_multi_solutions', False):
-            # In filtered runs, best-fit files can be indexed by filtered order.
-            chi_square_value = chi_square_from_best_fit_file(
-                param,
-                param['out_dir'] + f'Best_fit_sol{mode_pos}.dat',
-                custom_spectral_binning,
-            )
-
-        if chi_square_value is None and lnl_hat is not None and np.isfinite(lnl_hat) and np.isfinite(loglike_const):
+        # Use the fitted Gaussian likelihood directly, independent of saved plots.
+        chi_square_value = np.nan
+        if lnl_hat is not None and np.isfinite(lnl_hat) and np.isfinite(loglike_const):
             chi_square_value = float(-2.0 * (lnl_hat + loglike_const))
-        if chi_square_value is None:
-            chi_square_value = np.nan
 
         aic_value = aic(lnl_hat, n_fit)
         aicc_value = aicc(lnl_hat, n_fit, n_data_points)
@@ -2630,7 +2724,14 @@ def detect_gen_npar(param):
     parameters = []
     for key, value in param.items():
         if key.endswith('_range'):
-            if key == 'pp_range' or key == 'vmr_range':
+            if key in ('wave_range', 'pp_range', 'vmr_range') or (
+                param.get('PT_profile_type') == 'parametric' and (
+                    key == 'clr_range' or any(
+                        key == prefix + mol + '_range'
+                        for mol in param['fit_molecules'] for prefix in ('pp', 'vmr', 'clr')
+                    )
+                )
+            ):
                 pass
             else:
                 parameters.append(key)
@@ -2734,7 +2835,7 @@ def add_noise(param, data, noise_model=0):
     def gaussian_noise_curated(spec):
         spec_copy = spec + 0.0
         spec_final = spec + 0.0
-        red_chi = 100.0
+        red_chi = None
 
         for _ in range(1000):
             new_spec = gaussian_noise(spec_copy, no_less_zero=True)
@@ -2747,7 +2848,10 @@ def add_noise(param, data, noise_model=0):
                 new_chi_square,
                 len(new_spec[:, 0]),
             )
-            if 1.0 < new_red_chi < red_chi:
+            # Until a draw exceeds 1, keep the closest draw from below.
+            if (red_chi is None
+                    or 1.0 < new_red_chi < red_chi
+                    or (red_chi <= 1.0 and new_red_chi > red_chi)):
                 red_chi = new_red_chi + 0.0
                 spec_final = new_spec + 0.0
 
@@ -2842,34 +2946,6 @@ def add_noise(param, data, noise_model=0):
             spectrum = gaussian_noise_curated(spectrum)
 
     return spectrum
-
-
-def clean_c_files(directory):
-    file_list = glob.glob(directory + 'forward_mod/core_*.c')
-    if len(file_list) > 0:
-        for i in file_list:
-            os.system('rm ' + i)
-
-    file_list = glob.glob(directory + 'forward_mod/par_*.h')
-    if len(file_list) > 0:
-        for i in file_list:
-            os.system('rm ' + i)
-
-    file_list = glob.glob(directory + 'forward_mod/None*')
-    if len(file_list) > 0:
-        for i in file_list:
-            os.system('rm ' + i)
-
-    for j in range(0, 10):
-        file_list = glob.glob(directory + 'forward_mod/' + str(j) + '*')
-        if len(file_list) > 0:
-            for i in file_list:
-                os.system('rm ' + i)
-
-    file_list = glob.glob(directory + 'forward_mod/Result/Retrieval_*')
-    if len(file_list) > 0:
-        for i in file_list:
-            os.system('rm -rf ' + i)
 
 
 def reso_range(start, finish, res, bins=False):
