@@ -25,16 +25,18 @@ class RETRIEVAL:
         if not self.param['albedo_calc'] and not self.param['fp_over_fs']:
             self.param = take_star_spectrum(self.param)
 
-        if self.param['optimizer'] == 'multinest':
-            from ExoReL.samplers.multinest import MULTINEST # type: ignore
-            bayes = MULTINEST(self.param)
-            bayes.run_retrieval()
-        elif self.param['optimizer'] == 'nautilus':
-            from ExoReL.samplers.nautilus import NAUTILUS # type: ignore
-            bayes = NAUTILUS(self.param)
-            bayes.run_retrieval()
+        optimizer = self.param['optimizer']
+        if optimizer == 'multinest':
+            from .samplers.multinest import MULTINEST as sampler
+        elif optimizer == 'nautilus':
+            from .samplers.nautilus import NAUTILUS as sampler
+        elif optimizer == 'dynesty':
+            from .samplers.dynesty import DYNESTY as sampler
+        elif optimizer == 'emcee':
+            from .samplers.emcee import EMCEE as sampler
         else:
-            pass
+            raise ValueError(f'Unknown retrieval optimizer {optimizer!r}.')
+        sampler(self.param).run_retrieval()
 
 
 class CREATE_SPECTRUM:

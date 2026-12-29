@@ -126,28 +126,33 @@ def default_parameters():
     param['obs_numb'] = None  # Number of observations to be taken into account during retrieval
     param['reference_spec'] = None  # Spectrum key whose baseline stays fixed
     param['offset_to_fit'] = []  # Spectrum keys with positive offsets added to their data
-    param['optimizer'] = None  # Which optimizer to use during retrieval: 'multinest' or 'nautilus'
+    param['optimizer'] = None
     param['gen_dataset_mode'] = False
     param['resume_dataset'] = False  # Reuse dataset.csv and generate only unfinished samples
     param['save_clear_spectrum'] = False  # Save noiseless clear spectra alongside dataset outputs
     param['save_derived_temperatures'] = False  # Save Tp and Tirr in dataset.csv, in kelvin
-    param['random_seed'] = None  # Random seed for GEN_DATASET design matrix generation
+    param['random_seed'] = None
     param['verbose'] = False  # Emit informational forward-model messages
 
     #### [MULTINEST_PAR] ####
     param['multimodal'] = True
     param['max_modes'] = 100
     param['ev_tolerance'] = 0.5
-    param['nlive_p'] = 2000  # Number of live points (also used by Nautilus)
+    param['nlive_p'] = 2000
     param['multinest_resume'] = True
     param['multinest_verbose'] = False
 
     #### [NAUTILUS_PAR] ####
-    param['n_cpus'] = 12  # Local Nautilus processes. Multi-rank MPI runs use the communicator size.
+    param['n_cpus'] = 12
     param['nautilus_f_live'] = 0.01  # Maximum live-set evidence fraction before stopping
     param['nautilus_n_eff'] = 10000  # Minimum effective posterior sample size
     param['nautilus_resume'] = True  # Checkpoint to and resume from <name>_checkpoint.hdf5 (requires h5py)
     param['nautilus_verbose'] = False
+    param['dynesty_dynamic'] = True
+    param['emcee_moves'] = 'stretch'
+    param['emcee_nwalkers'] = None
+    param['emcee_burnin'] = 500
+    param['emcee_nsteps'] = 2000
 
     #### [Plotting_Options_PAR] ####
     param['wl_native'] = False  # use the opacity wl grid for the output
@@ -394,11 +399,22 @@ def setup_param_dict(param):
     if param['optimizer'] == 'multinest':
         param['nlive_p'] = int(param['nlive_p'])
         param['max_modes'] = int(param['max_modes'])
-    elif param['optimizer'] == 'nautilus':
-        for key in ('nlive_p', 'n_cpus', 'nautilus_n_eff'):
+    elif param['optimizer'] in ('nautilus', 'dynesty', 'emcee'):
+        if param['optimizer'] == 'dynesty' and not isinstance(param['dynesty_dynamic'], bool):
+            raise ValueError("'dynesty_dynamic' must be true or false.")
+        keys = ['n_cpus']
+        if param['optimizer'] == 'emcee':
+            keys.extend(['emcee_burnin', 'emcee_nsteps'])
+            if param['emcee_nwalkers'] is not None:
+                keys.append('emcee_nwalkers')
+        else:
+            keys.extend(['nlive_p', 'max_modes'])
+            if param['optimizer'] == 'nautilus':
+                keys.append('nautilus_n_eff')
+        for key in keys:
             param[key] = int(param[key])
-        if param['n_cpus'] < 1:
-            raise ValueError("'n_cpus' must be a positive integer.")
+            if param[key] < (0 if key == 'emcee_burnin' else 1):
+                raise ValueError(f"Invalid {key} for {param['optimizer']}.")
     elif param['optimizer'] == 'sobol' or param['optimizer'] == 'random':
         param['n_spectra'] = int(param['n_spectra'])
     else:
@@ -2616,7 +2632,11 @@ def write_stats_summary_files(param, prefix, multinest_stats, n_fitted_parameter
         # exist only for multimodal results and may be left over from earlier runs.
         return prefix + (f'solution{mode_idx}.txt' if len(modes) > 1 else '.txt')
 
-    summary_data = {'solutions': {}}
+    summary_data = {
+        'global_ln_Z': _safe_json_number(multinest_stats.get('global evidence')),
+        'global_ln_Z_error': _safe_json_number(multinest_stats.get('global evidence error')),
+        'solutions': {},
+    }
     txt_lines = []
 
     for mode_idx in mode_indices:
@@ -2672,7 +2692,10 @@ def write_stats_summary_files(param, prefix, multinest_stats, n_fitted_parameter
         txt_lines.append('')
         txt_lines.append(f'chi-square (d.o.f) = {_summary_float_str(chi_square_value)} ({dof})')
         txt_lines.append(f'Reduced chi-square = {_summary_float_str(reduced_chi_square_value)}')
-        txt_lines.append(f'ln Z               = {_summary_float_str(ln_z)} +- {_summary_float_str(ln_z_err)}')
+        evidence = 'unavailable' if _safe_json_number(ln_z) is None else _summary_float_str(ln_z)
+        if _safe_json_number(ln_z_err) is not None:
+            evidence += f' +- {_summary_float_str(ln_z_err)}'
+        txt_lines.append(f'ln Z               = {evidence}')
         if sigma_from_highest_evidence is not None:
             txt_lines.append(
                 'Evidence separation = '

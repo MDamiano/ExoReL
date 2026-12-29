@@ -71,7 +71,7 @@ def _checkpoint_settings(param, *, multinest=False):
     if multinest:
         ignored.difference_update(('nlive_p', 'multimodal', 'max_modes'))
     settings = {k: v for k, v in param.items()
-                if k not in ignored and not k.startswith(('nautilus_', 'plot_', 'multinest_'))}
+                if k not in ignored and not k.startswith(('nautilus_', 'plot_', 'multinest_', 'dynesty_', 'emcee_'))}
     # Only built-in grids may differ by roundoff in log10/power across platforms.
     for key, (generate, definition) in _CHECKPOINT_GRIDS.items():
         grid = settings.get(key)
@@ -979,7 +979,9 @@ class BAYESIAN_SAMPLER:
                 if self.param['plot_models'] or self.param['plot_elpd_stats']:
                     cube[:, i] = list(s['modes'][i]['maximum'])  # Maximum-likelihood sample.
                 if self.param['plot_models']:
-                    print(f"\nPlotting solution {i + 1} of {mds} with log-evidence: {s['modes'][i]['local log-evidence']:.2f}\n")
+                    evidence = s['modes'][i]['local log-evidence']
+                    detail = f' with log-evidence {evidence:.2f}' if np.isfinite(evidence) else ''
+                    print(f"\nPlotting solution {i + 1} of {mds}{detail}\n")
 
                     plot_nest_spec(self, cube[:, i], solutions=i, use_samples=samples_current)
                     plot_chemistry(self.param, solutions=i)

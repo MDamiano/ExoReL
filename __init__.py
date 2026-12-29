@@ -1,4 +1,4 @@
-__version__ = '3.2.2'
+__version__ = '3.2.3'
 __fmod_version__ = '3.3'
 __network_version__ = '1.0'
 

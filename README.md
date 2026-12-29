@@ -8,7 +8,7 @@
 Includes:
 * A routine to generate single reflection and emission spectrum with and without noise and errorbars;
 * A routine to generate datasets of reflection/emission spectra using Sobol or random sequencing;
-* A retrieval routine based on nested sampling (i.e. MultiNest or Nautilus).
+* Retrievals with MultiNest, Nautilus, Dynesty or emcee.
 
 ## Authors
 * [Mario Damiano](https://mdamiano.github.io/) (Jet Propulsion Laboratory, California Institute of Technology)
@@ -127,19 +127,61 @@ new `output_directory` to preserve the old run, or set `"multinest_resume": fals
 
 `mpirun -np 10 python exorel_retrieval.py`
 
-Alternatively, set `"optimizer": "nautilus"` to sample with [Nautilus](https://github.com/johannesulf/nautilus)
-(`pip install nautilus-sampler h5py`). Guard the retrieval call with `if __name__ == "__main__":`.
+The Python samplers share ExoReL's priors, likelihood, posterior plots and statistics.
+Install the packages for the `optimizer` you select.
+
+| `optimizer` | Install | Sampling settings |
+| --- | --- | --- |
+| `nautilus` | `pip install nautilus-sampler h5py` | `nlive_p`, `nautilus_f_live`, `nautilus_n_eff` |
+| `dynesty` | `pip install "dynesty>=3.2.0" scikit-learn` | `dynesty_dynamic` (default `true`), `nlive_p`, `ev_tolerance` |
+| `emcee` | `pip install "emcee>=3.1.5"` | `emcee_moves`, `emcee_nwalkers`, `emcee_burnin`, `emcee_nsteps` |
+
+Both Dynesty modes require [version 3.2.0](https://github.com/joshspeagle/dynesty/releases/tag/v3.2.0)
+or later for the revised evidence uncertainty estimate.
+Dynesty uses dynamic sampling by default. Set `"dynesty_dynamic": false` for a fixed
+number of live points. In dynamic mode, each batch and the initial run use `nlive_p`
+live points, so the combined count can exceed `nlive_p` where batches overlap.
+`ev_tolerance` controls the static run or the initial dynamic run. Dynesty uses its
+default effective sample size target to decide when to stop adding batches.
+
+Dynesty and emcee start fresh on each call and accept `random_seed`. Use separate output
+directories to keep previous results. Dynesty uses the same posterior mode separation as
+Nautilus when `multimodal` is enabled. Its evidence error applies to the global estimate.
+Use `global_ln_Z` and `global_ln_Z_error` in `stats_summary.json` for model comparisons.
+
+Set `emcee_moves` to select the proposal for each ensemble update.
+
+| Value | Proposal |
+| --- | --- |
+| `"stretch"` (default) | emcee's stretch move |
+| `"de"` | Differential evolution using differences between pairs of walkers |
+| `"de_snooker"` | 80% differential evolution and 20% snooker moves |
+
+Both differential evolution options require emcee 3.1.5 or newer and at least four
+walkers. ExoReL uses the [upstream snooker calculation](https://github.com/dfm/emcee/blob/main/src/emcee/moves/de_snooker.py)
+for the projection and acceptance factor, including on emcee 3.1.6.
+All moves require at least twice as many walkers as fitted parameters.
+`emcee_nwalkers` defaults to the larger of 32 and twice the fitted dimension.
+Each walker runs `emcee_burnin` discarded steps (500) followed by `emcee_nsteps`
+retained steps (2000).
+
+emcee exports one equally weighted posterior. Rows in
+`<name>_.txt` are ordered by step, then walker, with columns for weight, −2 ln L and
+physical parameters. Keep repeated states. Check the trace and autocorrelation time
+before interpreting the chain. Evidence fields are `null` for emcee.
+
+For all three Python samplers, guard the retrieval call with `if __name__ == "__main__":`.
 
 * **Local multiprocessing** — Run `python exorel_retrieval.py` and set `n_cpus` to the number of
   local processes for sampling and posterior spectra. The default is 12.
 * **MPI across nodes** — Use `mpi4py` built for the cluster's MPI installation and launch
   `mpirun -np 512 python -u -m mpi4py exorel_retrieval.py`. All ranks must call the retrieval
   and share the output directory. With multiple ranks, ExoReL uses the MPI communicator size
-  and ignores `n_cpus`. Only rank zero runs Nautilus and writes the checkpoint and chains.
+  and ignores `n_cpus`. Rank zero coordinates sampling and writes the chains.
   All ranks, including rank zero, evaluate likelihoods and split the posterior spectra.
   Set up ExoReL's data files before launching the job so the ranks can reuse the same installation.
 
-`nlive_p` sets the number of live points. `nautilus_f_live`, `nautilus_n_eff`, and `nautilus_resume` control the
+For Nautilus, `nautilus_f_live`, `nautilus_n_eff`, and `nautilus_resume` control the
 stopping criteria and checkpointing. Nautilus verifies the fitted parameters, prior settings, observation data,
 model settings and `nlive_p` before resuming. Worker counts, `nautilus_n_eff` and plotting options
 can change. While exploration is in progress, you can also change `nautilus_f_live`.

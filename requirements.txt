@@ -16,5 +16,8 @@ arviz>=1.2,<2
 # mpi4py             # for parallel retrievals
 # nautilus-sampler   # for optimizer='nautilus'
 # h5py               # for Nautilus checkpoints (nautilus_resume)
+# dynesty>=3.2.0     # for optimizer='dynesty' (static and dynamic)
+# scikit-learn       # for Dynesty mode separation when multimodal=true
+# emcee>=3.1.5       # for optimizer='emcee'
 # torch              # for Deep Learning emulator forward modeling and retrievals
 # torchvision        # for Deep Learning emulator forward modeling and retrievals

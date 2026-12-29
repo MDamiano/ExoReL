@@ -2804,17 +2804,10 @@ def plot_posteriors(mnest, prefix, results, parameters, mds_orig):
         data = _posteriors_gas_to_vmr(raw_data)
         np.savetxt(prefix + '_PostProcess.txt', data)
         s = results.get_stats()
-        order = data[:, 1].argsort()[::-1]
-        samples = data[order, 2:]
-        weights = data[order, 0]
-        loglike = data[order, 1]
-        Z = s.get('global evidence', s.get('global_logE', [0]))
-        if isinstance(Z, (list, tuple, np.ndarray)):
-            Z = Z[0]
-        logvol = log(weights) + 0.5 * loglike + Z
-        logvol = logvol - logvol.max()
-
-        print("Solution global log-evidence: " + str(Z))
+        if mnest.param.get('optimizer') != 'emcee':
+            data = data[data[:, 1].argsort()[::-1]]
+            print("Solution global log-evidence: " + str(s.get('global evidence', np.nan)))
+        samples, weights = data[:, 2:], data[:, 0]
 
         # Trace
         _traceplot(samples, weights, labels, prefix + 'Nest_trace.png')

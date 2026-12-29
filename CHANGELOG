@@ -1,3 +1,11 @@
+## [3.2.3] - Unreleased
+- Added Dynesty (`optimizer='dynesty'`). Dynamic sampling is the default. Set `dynesty_dynamic=false` for static sampling. In dynamic mode, `nlive_p` sets the initial and per-batch live point count, and `ev_tolerance` applies to the initial run. Both modes require `dynesty>=3.2.0` for the revised evidence uncertainty estimate. Multimodal post-processing uses scikit-learn.
+- Added ensemble MCMC with `optimizer='emcee'`. Configure walkers, burn-in and retained steps with `emcee_nwalkers`, `emcee_burnin` and `emcee_nsteps`. Chains and trace plots preserve step and walker order. ExoReL reports mean acceptance and checks the integrated autocorrelation time.
+- Set `emcee_moves` to `stretch` (default), `de` (differential evolution) or `de_snooker` (80% differential evolution and 20% snooker moves). Both differential evolution options require `emcee>=3.1.5` and at least four walkers.
+- Dynesty and emcee support local multiprocessing with `n_cpus` and multi-node MPI for sampling and posterior spectra. Both reuse the existing retrieval plots and statistics, accept `random_seed` and start fresh on each run.
+- Added `global_ln_Z` and `global_ln_Z_error` to `stats_summary.json` for model comparisons.
+- Unknown retrieval optimizers now raise a `ValueError`.
+
 ## [3.2.2] - 12/21/26
 - Removed the unused `hazes` option and aerosol table loading. Older parameter files with `"hazes": false` still work. Setting it to true raises an error because ExoReL does not model hazes.
 - Removed the C radiative-transfer solver, its wavelength grid, and its build and output files. Radiative transfer now uses Python. The emulator and AI acceleration remain available.
