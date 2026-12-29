@@ -235,9 +235,20 @@ def setup_emulator_networks() -> None:
     """Install the optional networks on first use or before an offline job."""
     forward_mod_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "forward_mod")
     networks_path = os.path.join(forward_mod_path, "networks")
-    if _version_matches(os.path.join(networks_path, "__network_version__"), __network_version__):
+    marker = os.path.join(networks_path, "__network_version__")
+    if _version_matches(marker, __network_version__):
         return
 
+    from filelock import FileLock
+
+    # Keep the lock outside the directory being replaced. Another rank may
+    # finish installing the networks while this process waits.
+    with FileLock(os.path.join(forward_mod_path, ".networks.lock")):
+        if not _version_matches(marker, __network_version__):
+            _install_emulator_networks(forward_mod_path, networks_path)
+
+
+def _install_emulator_networks(forward_mod_path: str, networks_path: str) -> None:
     print(
         "ExoReL: Emulator networks are missing or outdated. Downloading from "
         "Google Drive (~820 MB)... This may take a few minutes.",

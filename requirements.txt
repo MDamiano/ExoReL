@@ -8,6 +8,7 @@ spectres
 stsynphot
 synphot
 gdown
+filelock
 arviz>=1.2,<2
 
 # Optional (not installed by default):

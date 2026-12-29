@@ -123,6 +123,15 @@ def write_if_changed(path, write):
 
 
 class _CheckpointSampler(Sampler):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # A resumed, explored sampler no longer reports f_live. Restore the
+        # recorded value before a full write can recreate the checkpoint.
+        if getattr(self, 'explored', False):
+            import h5py
+            with h5py.File(self.filepath, 'r') as checkpoint:
+                self._last_f_live = checkpoint.attrs['exorel_f_live']
+
     @property
     def f_live(self):
         # Nautilus returns None once exploration ends. Keep its final stopping check.
