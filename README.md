@@ -8,7 +8,7 @@
 Includes:
 * A routine to generate single reflection and emission spectrum with and without noise and errorbars;
 * A routine to generate datasets of reflection/emission spectra using Sobol or random sequencing;
-* Retrievals with MultiNest, Nautilus, Dynesty or emcee.
+* Retrievals with MultiNest, Nautilus, Dynesty, emcee or parallel-tempered MCMC.
 
 ## Authors
 * [Mario Damiano](https://mdamiano.github.io/) (Jet Propulsion Laboratory, California Institute of Technology)
@@ -134,7 +134,14 @@ Install the packages for the `optimizer` you select.
 | --- | --- | --- |
 | `nautilus` | `pip install nautilus-sampler h5py` | `nlive_p`, `nautilus_f_live`, `nautilus_n_eff` |
 | `dynesty` | `pip install "dynesty>=3.2.0" scikit-learn` | `dynesty_dynamic` (default `true`), `nlive_p`, `ev_tolerance` |
-| `emcee` | `pip install "emcee>=3.1.5"` | `emcee_moves`, `emcee_nwalkers`, `emcee_burnin`, `emcee_nsteps` |
+| `emcee` | `pip install "emcee>=3.1.5" h5py` | `emcee_moves`, `emcee_nwalkers`, `emcee_burnin`, `emcee_nsteps`, `emcee_evidence_draws` |
+| `ptmcmc` | `pip install "emcee>=3.1.5" h5py` | Same walker, move and step settings, plus `ptmcmc_ntemps`, `ptmcmc_swap_interval`, `ptmcmc_prior_draws` |
+
+Set the selected sampler's `multinest_verbose`, `nautilus_verbose`, `dynesty_verbose`,
+`emcee_verbose` or `ptmcmc_verbose` to `true` for progress and run summaries.
+All five default to `false`. General ExoReL and forward-model messages use the
+separate `verbose` setting. MCMC progress bars use `tqdm` and PT-MCMC shows one bar
+per phase across all temperatures. Diagnostics are saved even with progress disabled.
 
 Both Dynesty modes require [version 3.2.0](https://github.com/joshspeagle/dynesty/releases/tag/v3.2.0)
 or later for the revised evidence uncertainty estimate.
@@ -144,12 +151,36 @@ live points, so the combined count can exceed `nlive_p` where batches overlap.
 `ev_tolerance` controls the static run or the initial dynamic run. Dynesty uses its
 default effective sample size target to decide when to stop adding batches.
 
-Dynesty and emcee start fresh on each call and accept `random_seed`. Use separate output
-directories to keep previous results. Dynesty uses the same posterior mode separation as
+Dynesty, emcee and PT-MCMC accept `random_seed`. Dynesty uses the same posterior mode separation as
 Nautilus when `multimodal` is enabled. Its evidence error applies to the global estimate.
 Use `global_ln_Z` and `global_ln_Z_error` in `stats_summary.json` for model comparisons.
 
-Set `emcee_moves` to select the proposal for each ensemble update.
+### Resuming Dynesty, emcee and PT-MCMC
+
+The [optimizer examples](examples/optimizers.json) enable checkpointing by default.
+Rerun the retrieval in the same `output_directory` to continue from the last saved step.
+
+| Setting | Checkpoint | When saved |
+| --- | --- | --- |
+| `dynesty_resume` | `<name>_dynesty.save` and its `.json` settings file | At Dynesty's 60-second checkpoints and completion, in static and dynamic mode |
+| `emcee_resume` | `<name>_emcee.h5` | Every step, with separate burn-in and production groups |
+| `ptmcmc_resume` | `<name>_ptmcmc.h5` | After the first and last steps of each phase and about every 60 seconds, across all temperatures |
+
+ExoReL checks the model, priors, observations, sampler version and sampling settings
+before resuming. You can change worker counts, verbosity and plotting options.
+Only load trusted Dynesty checkpoints because they use Python pickle.
+Set the selected resume key to `false` to skip checkpoint reads and writes for that run.
+Existing checkpoints remain available. Use a new output directory to keep both runs.
+
+For both MCMC samplers, `emcee_nsteps` is the total production length per walker.
+Increasing it from 3000 to 10000 adds 7000 steps and preserves the original burn-in.
+A target below the saved length raises an error. A completed chain reuses its evidence
+evaluations unless the draw count or production length changes. Both MCMC samplers
+require `h5py` when checkpointing is enabled.
+
+### Ensemble MCMC and evidence
+
+Set `emcee_moves` to select the proposal for each ensemble update in emcee or PT-MCMC.
 
 | Value | Proposal |
 | --- | --- |
@@ -165,12 +196,39 @@ All moves require at least twice as many walkers as fitted parameters.
 Each walker runs `emcee_burnin` discarded steps (500) followed by `emcee_nsteps`
 retained steps (2000).
 
-emcee exports one equally weighted posterior. Rows in
+Both samplers export one equally weighted posterior. Rows in
 `<name>_.txt` are ordered by step, then walker, with columns for weight, −2 ln L and
-physical parameters. Keep repeated states. Check the trace and autocorrelation time
-before interpreting the chain. Evidence fields are `null` for emcee.
+physical parameters. Keep repeated states. PT-MCMC exports only the cold ensemble (β = 1).
 
-For all three Python samplers, guard the retrieval call with `if __name__ == "__main__":`.
+**emcee** uses [bridge sampling](https://arxiv.org/abs/1703.05984). It fits a Gaussian
+to the first half of the retained chain in probit-transformed prior coordinates and
+uses the second half with `emcee_evidence_draws` additional proposal evaluations
+(2048 by default). Set this to 0 to skip evidence calculation. Disabled or failed
+estimates, including insufficient overlap, yield `null` evidence fields.
+
+**PT-MCMC** runs `emcee_nwalkers` walkers per temperature. The fixed ladder has
+`ptmcmc_ntemps` inverse temperatures (default 17, minimum 3) with β = t⁴ for t
+evenly spaced from 1 to 0. Each neighboring pair attempts exchanges every
+`ptmcmc_swap_interval` steps (default 1). Likelihood evaluations within each
+ensemble use the shared pool. Budget roughly one emcee run per temperature.
+
+Thermodynamic integration averages ln L at each β and applies Simpson's rule in t.
+The hottest ensemble samples the prior conditional on finite likelihood. ExoReL
+adds the log of the finite fraction from `ptmcmc_prior_draws` independent prior
+evaluations (4096 by default) to include rejected prior volume. Increase this count
+if few draws are valid. Zero valid draws yield `null` evidence.
+
+Check `<name>_mcmc_diagnostics.json` for acceptance, autocorrelation times and
+chain length checks at each β. PT-MCMC also reports adjacent swap acceptance in
+cold-to-hot order and the absolute difference between Simpson and trapezoidal
+estimates. The reported `global_ln_Z_error` estimates Monte Carlo uncertainty from
+time batches and independent draws. It excludes temperature discretization bias
+and missed modes. Check independent seeds and repeat PT-MCMC with more temperatures
+before using small evidence differences for model selection.
+
+### Parallel execution
+
+For all Python samplers, guard the retrieval call with `if __name__ == "__main__":`.
 
 * **Local multiprocessing** — Run `python exorel_retrieval.py` and set `n_cpus` to the number of
   local processes for sampling and posterior spectra. The default is 12.

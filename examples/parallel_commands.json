@@ -1,0 +1,20 @@
+{
+  "mpirun": {
+    "command": "OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 mpirun -np 12 python -u -m mpi4py script.py",
+    "optimizers": ["multinest", "dynesty", "emcee", "ptmcmc"],
+    "workers": "Set the number of MPI ranks with -np. All ranks must share the output directory. MPI ignores n_cpus."
+  },
+  "mpirun_nautilus": {
+    "command": "OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 mpirun --output :raw -np 12 python -u -m mpi4py script.py",
+    "optimizers": ["nautilus"],
+    "workers": "Set the number of MPI ranks with -np. All ranks must share the output directory. MPI ignores n_cpus."
+  },
+  "multiprocessing": {
+    "command": "OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -u script.py",
+    "optimizers": ["nautilus", "dynesty", "emcee", "ptmcmc"],
+    "workers": "Set n_cpus in the retrieval JSON.",
+    "retrieval_settings": {
+      "n_cpus": 12
+    }
+  }
+}

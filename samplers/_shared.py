@@ -1,5 +1,6 @@
 import copy
 import io
+import json
 import multiprocessing
 import os
 import traceback
@@ -22,6 +23,26 @@ def _set_likelihood(function):
 def worker_loglike(point):
     """Evaluate a point using the model loaded on this worker."""
     return _likelihood(point)
+
+
+def checkpoint_settings(param, version, keys):
+    """Record model inputs and sampler settings needed to continue a retrieval."""
+    settings = json.loads(shared._checkpoint_settings(param))
+    settings.update({key: param[key] for key in keys})
+    settings['sampler_version'] = version
+    return json.dumps(settings, sort_keys=True)
+
+
+def check_settings(path, saved, settings):
+    """Reject incompatible checkpoints before archiving the new parameter file."""
+    try:
+        changed = shared._changed_settings(saved, settings)
+    except (TypeError, ValueError, AttributeError):
+        changed = ['missing or invalid settings']
+    if changed:
+        name = json.loads(settings)['optimizer']
+        raise ValueError(f"Incompatible checkpoint {path} ({', '.join(changed)}). "
+                         f"Use a new output_directory or set {name}_resume=false to start fresh.")
 
 
 class _MPILikelihood:
@@ -196,12 +217,12 @@ class PosteriorSampler(BAYESIAN_SAMPLER):
             if self._is_root():
                 distributed.stop()
 
-    def _draw(self, n_params, distributed):
+    def _draw(self, n_params, distributed, **options):
         if distributed is not None or self.param['n_cpus'] == 1:
-            return self._sample(n_params, distributed, MPIsize)
+            return self._sample(n_params, distributed, MPIsize, **options)
         workers = self.param['n_cpus']
         with multiprocessing.Pool(workers, initializer=_set_likelihood, initargs=(self._unit_loglike,)) as pool:
-            return self._sample(n_params, pool, workers)
+            return self._sample(n_params, pool, workers, **options)
 
     def _write_posterior(self, posterior, prefix, split=separate_modes, mode_error=None):
         points, log_w, log_l, log_z, log_z_err = posterior
@@ -216,7 +237,7 @@ class PosteriorSampler(BAYESIAN_SAMPLER):
         write_if_changed(prefix + '.txt', lambda f: np.savetxt(f, chain))
 
         labels = np.zeros(len(chain), dtype=int)
-        if np.isfinite(log_z) and self.param['multimodal']:
+        if split is not None and np.isfinite(log_z) and self.param['multimodal']:
             labels = split(points, weights, self.param['max_modes'])
 
         mds_orig = int(labels.max()) + 1

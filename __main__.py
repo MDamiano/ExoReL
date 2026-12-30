@@ -34,6 +34,8 @@ class RETRIEVAL:
             from .samplers.dynesty import DYNESTY as sampler
         elif optimizer == 'emcee':
             from .samplers.emcee import EMCEE as sampler
+        elif optimizer == 'ptmcmc':
+            from .samplers.ptmcmc import PTMCMC as sampler
         else:
             raise ValueError(f'Unknown retrieval optimizer {optimizer!r}.')
         sampler(self.param).run_retrieval()

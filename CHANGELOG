@@ -1,8 +1,12 @@
 ## [3.2.3] - Unreleased
+- Each sampler has its own verbosity setting, disabled by default. Use `dynesty_verbose` for Dynesty progress, `emcee_verbose` for emcee and `ptmcmc_verbose` for PT-MCMC. The global `verbose` setting no longer controls Dynesty.
 - Added Dynesty (`optimizer='dynesty'`). Dynamic sampling is the default. Set `dynesty_dynamic=false` for static sampling. In dynamic mode, `nlive_p` sets the initial and per-batch live point count, and `ev_tolerance` applies to the initial run. Both modes require `dynesty>=3.2.0` for the revised evidence uncertainty estimate. Multimodal post-processing uses scikit-learn.
 - Added ensemble MCMC with `optimizer='emcee'`. Configure walkers, burn-in and retained steps with `emcee_nwalkers`, `emcee_burnin` and `emcee_nsteps`. Chains and trace plots preserve step and walker order. ExoReL reports mean acceptance and checks the integrated autocorrelation time.
 - Set `emcee_moves` to `stretch` (default), `de` (differential evolution) or `de_snooker` (80% differential evolution and 20% snooker moves). Both differential evolution options require `emcee>=3.1.5` and at least four walkers.
-- Dynesty and emcee support local multiprocessing with `n_cpus` and multi-node MPI for sampling and posterior spectra. Both reuse the existing retrieval plots and statistics, accept `random_seed` and start fresh on each run.
+- Added bridge sampling for emcee evidence. Set `emcee_evidence_draws=0` to skip the additional likelihood evaluations.
+- Added parallel-tempered emcee ensembles with `optimizer='ptmcmc'`, neighboring exchanges, per-temperature diagnostics and thermodynamic integration including rejected prior volume. Only the cold chain enters posterior plots and statistics.
+- Dynesty, emcee and PT-MCMC support local multiprocessing with `n_cpus` and multi-node MPI for sampling and posterior spectra. They reuse the existing retrieval plots and statistics and accept `random_seed`.
+- Enabled checkpointing by default with `dynesty_resume`, `emcee_resume` and `ptmcmc_resume`. Both MCMC samplers use HDF5 and extend existing chains to the total production length specified by `emcee_nsteps`.
 - Added `global_ln_Z` and `global_ln_Z_error` to `stats_summary.json` for model comparisons.
 - Unknown retrieval optimizers now raise a `ValueError`.
 

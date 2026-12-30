@@ -2804,7 +2804,7 @@ def plot_posteriors(mnest, prefix, results, parameters, mds_orig):
         data = _posteriors_gas_to_vmr(raw_data)
         np.savetxt(prefix + '_PostProcess.txt', data)
         s = results.get_stats()
-        if mnest.param.get('optimizer') != 'emcee':
+        if mnest.param.get('optimizer') not in ('emcee', 'ptmcmc'):
             data = data[data[:, 1].argsort()[::-1]]
             print("Solution global log-evidence: " + str(s.get('global evidence', np.nan)))
         samples, weights = data[:, 2:], data[:, 0]

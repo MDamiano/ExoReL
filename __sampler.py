@@ -71,7 +71,7 @@ def _checkpoint_settings(param, *, multinest=False):
     if multinest:
         ignored.difference_update(('nlive_p', 'multimodal', 'max_modes'))
     settings = {k: v for k, v in param.items()
-                if k not in ignored and not k.startswith(('nautilus_', 'plot_', 'multinest_', 'dynesty_', 'emcee_'))}
+                if k not in ignored and not k.startswith(('nautilus_', 'plot_', 'multinest_', 'dynesty_', 'emcee_', 'ptmcmc_'))}
     # Only built-in grids may differ by roundoff in log10/power across platforms.
     for key, (generate, definition) in _CHECKPOINT_GRIDS.items():
         grid = settings.get(key)

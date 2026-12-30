@@ -9,12 +9,7 @@ try:
 except:
     multinest_import = False
 
-if multinest_import:
-    if MPIrank == 1:
-        from pymultinest.run import lib_mpi
-
-        print('MultiNest library: "' + str(lib_mpi) + '" correctly loaded.')
-else:
+if not multinest_import:
     raise ImportError ('ERRORS OCCURRED - Check your MultiNest installation.')
 
 
@@ -59,6 +54,10 @@ class MULTINEST(BAYESIAN_SAMPLER):
 
     def run_retrieval(self):
         is_root = self._is_root()
+        verbose = self.param['multinest_verbose']
+        if verbose and MPIrank == 1:
+            from pymultinest.run import lib_mpi
+            print('MultiNest library: "' + str(lib_mpi) + '" correctly loaded.')
         prefix = self.param['out_dir'] + self.param['name_p'] + '_'
         # All ranks must stop before _prepare_run archives the parfile or enters MPI.
         error = None
@@ -76,7 +75,7 @@ class MULTINEST(BAYESIAN_SAMPLER):
         def loglike(cube, ndim, nparams):
             return self._prior_loglike(cube, ndim, nparams, clr_ppf=ppf)
 
-        if is_root:
+        if is_root and verbose:
             time1 = time.time()
 
         pymultinest.run(LogLikelihood=loglike,
@@ -90,12 +89,11 @@ class MULTINEST(BAYESIAN_SAMPLER):
                         evidence_tolerance=self.param['ev_tolerance'],
                         n_live_points=self.param['nlive_p'],
                         resume=self.param['multinest_resume'],
-                        verbose=self.param['multinest_verbose'],
+                        verbose=verbose,
                         init_MPI=False)
 
-        if is_root:  # Plot Nest_spectrum
-            time2 = time.time()
-            elapsed((time2 - time1) * (10 ** 9))
+        if is_root and verbose:
+            elapsed((time.time() - time1) * (10 ** 9))
 
         ### POST-PROCESSING ###
         multinest_results = pymultinest.Analyzer(n_params=len(parameters), outputfiles_basename=prefix, verbose=False)

@@ -149,10 +149,20 @@ def default_parameters():
     param['nautilus_resume'] = True  # Checkpoint to and resume from <name>_checkpoint.hdf5 (requires h5py)
     param['nautilus_verbose'] = False
     param['dynesty_dynamic'] = True
+    param['dynesty_resume'] = True
+    param['dynesty_verbose'] = False
+    param['emcee_resume'] = True
+    param['emcee_verbose'] = False
     param['emcee_moves'] = 'stretch'
     param['emcee_nwalkers'] = None
     param['emcee_burnin'] = 500
     param['emcee_nsteps'] = 2000
+    param['emcee_evidence_draws'] = 2048
+    param['ptmcmc_resume'] = True
+    param['ptmcmc_verbose'] = False
+    param['ptmcmc_ntemps'] = 17
+    param['ptmcmc_swap_interval'] = 1
+    param['ptmcmc_prior_draws'] = 4096
 
     #### [Plotting_Options_PAR] ####
     param['wl_native'] = False  # use the opacity wl grid for the output
@@ -399,21 +409,29 @@ def setup_param_dict(param):
     if param['optimizer'] == 'multinest':
         param['nlive_p'] = int(param['nlive_p'])
         param['max_modes'] = int(param['max_modes'])
-    elif param['optimizer'] in ('nautilus', 'dynesty', 'emcee'):
+    elif param['optimizer'] in ('nautilus', 'dynesty', 'emcee', 'ptmcmc'):
+        resume_key = param['optimizer'] + '_resume'
+        if not isinstance(param[resume_key], bool):
+            raise ValueError(f"'{resume_key}' must be true or false.")
         if param['optimizer'] == 'dynesty' and not isinstance(param['dynesty_dynamic'], bool):
             raise ValueError("'dynesty_dynamic' must be true or false.")
         keys = ['n_cpus']
-        if param['optimizer'] == 'emcee':
+        if param['optimizer'] in ('emcee', 'ptmcmc'):
             keys.extend(['emcee_burnin', 'emcee_nsteps'])
+            if param['optimizer'] == 'ptmcmc':
+                keys.extend(['ptmcmc_ntemps', 'ptmcmc_swap_interval', 'ptmcmc_prior_draws'])
+            else:
+                keys.append('emcee_evidence_draws')
             if param['emcee_nwalkers'] is not None:
                 keys.append('emcee_nwalkers')
         else:
             keys.extend(['nlive_p', 'max_modes'])
             if param['optimizer'] == 'nautilus':
                 keys.append('nautilus_n_eff')
+        minimum = {'emcee_burnin': 0, 'emcee_evidence_draws': 0, 'ptmcmc_ntemps': 3}
         for key in keys:
             param[key] = int(param[key])
-            if param[key] < (0 if key == 'emcee_burnin' else 1):
+            if param[key] < minimum.get(key, 1):
                 raise ValueError(f"Invalid {key} for {param['optimizer']}.")
     elif param['optimizer'] == 'sobol' or param['optimizer'] == 'random':
         param['n_spectra'] = int(param['n_spectra'])

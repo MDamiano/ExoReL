@@ -116,13 +116,15 @@ class NAUTILUS(PosteriorSampler):
             if pool is not None:
                 pool.close()
                 pool.join()
-        elapsed((time.time() - time1) * (10 ** 9))
+        if self.param['nautilus_verbose']:
+            elapsed((time.time() - time1) * (10 ** 9))
         return sampler
 
     def _write_posterior(self, sampler, prefix):
         log_z_err = 1.0 / np.sqrt(sampler.n_eff) if sampler.n_eff > 0 else np.nan
         posterior = (*sampler.posterior(), sampler.log_z, log_z_err)
         output = super()._write_posterior(posterior, prefix, separate_modes, lambda w: np.linalg.norm(w) / w.sum())
-        print(f'Nautilus: log Z = {sampler.log_z:.2f} +- {log_z_err:.2f}, effective samples = {sampler.n_eff:.0f}, '
-              f'likelihood calls = {sampler.n_like}, modes = {output[2]}')
+        if self.param['nautilus_verbose']:
+            print(f'Nautilus: log Z = {sampler.log_z:.2f} +- {log_z_err:.2f}, effective samples = {sampler.n_eff:.0f}, '
+                  f'likelihood calls = {sampler.n_like}, modes = {output[2]}')
         return output
